@@ -25,8 +25,12 @@ public final class NativeLibrary {
     public String[] labels=DEFAULT_LABELS.clone();
     public volatile String host=DEFAULT_HOST,theme="dark",size="normal",adultMode="all";
     public volatile int scale=10;
-    public volatile boolean review=true,adultEnabled=false,coverRight=false;
+    public volatile boolean review=true,adultEnabled=false,coverRight=false,hideOna=true;
     public volatile int lastRawCount=0;
+    private final ThreadLocal<Integer> pageRawCount=new ThreadLocal<>();
+    /** Call on the same worker immediately after search; independent of overlapping searches. */
+    public int currentPageRawCount(){Integer n=pageRawCount.get();return n==null?0:n;}
+    private void setPageRawCount(int count){pageRawCount.set(count);lastRawCount=count;}
     public final List<String> collectionNames=new ArrayList<>();
 
     private final SharedPreferences preferences;
@@ -34,6 +38,7 @@ public final class NativeLibrary {
     private final Map<String,Entry> data=new LinkedHashMap<>();
     private Map<String,String> genreCache;
     private String genreHost;
+    private volatile String unsupportedOnaExclusionHost;
 
     public NativeLibrary(Context context){
         preferences=context.getSharedPreferences("native-library-1",Context.MODE_PRIVATE);
@@ -48,6 +53,7 @@ public final class NativeLibrary {
             review=s.optBoolean("review",true);
             adultEnabled=s.optBoolean("adultEnabled");
             coverRight=s.optBoolean("coverRight");
+            hideOna=s.optBoolean("hideOna",true);
             JSONArray ll=s.optJSONArray("labels");
             if(ll!=null)for(int i=0;i<4;i++){String v=ll.optString(i,"").trim(); if(!v.isEmpty()) labels[i]=v;}
             collectionNames.addAll(strings(s.optJSONArray("collections")));
@@ -83,6 +89,15 @@ public final class NativeLibrary {
         return e==null?null:copy(e);
     }
     public synchronized boolean isHidden(String key){Entry e=find(key);return e!=null&&e.hidden;}
+    /** Presentation filter only; saved ONA remain available to exports and can be shown again. */
+    public synchronized boolean isVisible(Entry e){
+        if(e==null||e.hidden||(!adultEnabled&&e.adult)||(hideOna&&isOna(e.kind)))return false;
+        Entry saved=data.get(e.key);
+        return saved==null||!saved.hidden;
+    }
+    public boolean visible(Entry e){return isVisible(e);}
+    private static boolean isOna(String kind){return "ona".equalsIgnoreCase(kind);}
+
     public synchronized void setHidden(Entry e,boolean hidden){e.hidden=hidden;save(e);}
     public synchronized void save(Entry e){
         if(e==null)return;
@@ -101,7 +116,7 @@ public final class NativeLibrary {
         JSONObject s=new JSONObject();
         put(s,"host",Provider.providerHost(host));put(s,"theme",theme);put(s,"size",size);
         put(s,"scale",scale==5?5:10);put(s,"review",review);put(s,"adultEnabled",adultEnabled);
-        put(s,"coverRight",coverRight);put(s,"labels",new JSONArray(java.util.Arrays.asList(labels)));
+        put(s,"coverRight",coverRight);put(s,"hideOna",hideOna);put(s,"labels",new JSONArray(java.util.Arrays.asList(labels)));
         put(s,"collections",new JSONArray(collectionNames));
         preferences.edit().putString("settings",s.toString()).apply();
     }
@@ -131,25 +146,42 @@ public final class NativeLibrary {
     }
 
     public List<Entry> search(String status,String query,String year,String kind,String genre,int page)throws IOException{
-        Uri.Builder u=request("/catalog");
-        add(u,"status",status);add(u,"q",query);add(u,"year",year);add(u,"kind",kind);add(u,"genre",genre);
-        u.appendQueryParameter("page",Integer.toString(Math.max(1,page)));
+        if(page>250){setPageRawCount(0);return new ArrayList<>();}
+        final String requestHost=host;
+        final boolean exclusion=hideOna;
+        final String requestedKind=exclusion&&isOna(kind)?null:kind;
         String mode=adultEnabled?adultMode:"normal";
-        if("rx".equals(mode))u.appendQueryParameter("adult","rx");
-        JSONArray a=remoteList(u.build());
+        boolean pushExclusion=exclusion&&empty(requestedKind)&&!requestHost.equals(unsupportedOnaExclusionHost);
+        JSONArray a;
+        try{
+            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,mode,pushExclusion));
+        }catch(Provider.InvalidQuery invalid){
+            if(!pushExclusion)throw invalid;
+            // Do not retry transport/rate-limit failures. Older servers may reject the negative filter.
+            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,mode,false));
+            unsupportedOnaExclusionHost=requestHost;
+        }
         List<Entry> out=new ArrayList<>();
         for(int i=0;i<a.length();i++){
             JSONObject o=a.optJSONObject(i);
             if(o==null)continue;
             Entry e=merge(person(o));
-            if(!e.id.isEmpty()&&!e.hidden&&(!e.adult||adultEnabled)&&(!"normal".equals(mode)||!e.adult)&&(!"rx".equals(mode)||e.adult))out.add(e);
+            if(!e.id.isEmpty()&&isVisible(e)&&(!"normal".equals(mode)||!e.adult)&&(!"rx".equals(mode)||e.adult))out.add(e);
         }
-        lastRawCount=a.length();
+        setPageRawCount(a.length());
         return out;
+    }
+    private static Uri catalogUri(String host,String status,String query,String year,String kind,String genre,int page,String mode,boolean excludeOna){
+        Uri.Builder u=new Uri.Builder().scheme("https").authority("catalog.local").path("/catalog").appendQueryParameter("host",host);
+        add(u,"status",status);add(u,"q",query);add(u,"year",year);add(u,"kind",kind);add(u,"genre",genre);
+        u.appendQueryParameter("page",Integer.toString(Math.max(1,page)));
+        if("rx".equals(mode))u.appendQueryParameter("adult","rx");
+        if(excludeOna)u.appendQueryParameter("exclude_ona","1");
+        return u.build();
     }
     public Entry details(Entry prior)throws IOException{
         JSONArray a=remoteList(request("/details").appendQueryParameter("id",prior.id).build());
-        if(a.length()==0||a.optJSONObject(0)==null)return prior;
+        if(a.length()==0||a.optJSONObject(0)==null)return visibleDetails(prior);
         JSONObject node=a.optJSONObject(0);
         Entry fresh=person(node);
         copyPersonal(prior,fresh);
@@ -159,7 +191,7 @@ public final class NativeLibrary {
             JSONObject anime=obj==null?null:obj.optJSONObject("anime");
             if(anime==null)continue;
             Entry e=merge(person(anime));
-            if(!e.id.isEmpty()&&!e.hidden&&(!e.adult||adultEnabled)&&!e.key.equals(fresh.key))fresh.related.add(e);
+            if(!e.id.isEmpty()&&!e.key.equals(fresh.key))fresh.related.add(e);
         }
         // The details response is authoritative for relations, including an empty list.
         List<Entry> relations=fresh.related;
@@ -168,7 +200,10 @@ public final class NativeLibrary {
             fresh.related=relations;
             if(data.containsKey(fresh.key)){data.put(fresh.key,copy(fresh));persist();}
         }
-        return fresh;
+        return visibleDetails(fresh);
+    }
+    private Entry visibleDetails(Entry entry){
+        Entry n=copy(entry);n.related.removeIf(v->!isVisible(v));return n;
     }
     public boolean testHost(String candidate)throws IOException{
         if(!DEFAULT_HOST.equals(candidate)&&!"shikimori.one".equals(candidate))return false;
@@ -194,7 +229,7 @@ public final class NativeLibrary {
         }catch(JSONException ex){throw new IOException("Некорректный ответ каталога",ex);}
     }
     public Bitmap poster(Entry e){
-        if(e==null||e.poster==null||e.poster.isEmpty()||(e.adult&&!adultEnabled))return null;
+        if(e==null||e.poster==null||e.poster.isEmpty()||(e.adult&&!adultEnabled)||(hideOna&&isOna(e.kind)))return null;
         try{
             Provider.Picture p=provider.picture(e.poster);if(p==null)return null;
             BitmapFactory.Options opts=new BitmapFactory.Options();
@@ -250,6 +285,7 @@ public final class NativeLibrary {
         try{
             JSONObject response=new JSONObject(new String(provider.data(u),StandardCharsets.UTF_8));
             JSONObject body=response.optJSONObject("data");JSONArray rows=body==null?null:body.optJSONArray("animes");
+            if(rows==null&&response.optJSONArray("errors")!=null)throw new Provider.InvalidQuery("Каталог не принял параметры");
             if(rows==null)throw new IOException("Каталог не вернул данные");
             return rows;
         }catch(JSONException e){throw new IOException("Некорректный ответ каталога",e);}
@@ -261,7 +297,6 @@ public final class NativeLibrary {
         if(fresh.description.isEmpty())fresh.description=saved.description;
         if(fresh.episodes==0)fresh.episodes=saved.episodes;if(fresh.duration==0)fresh.duration=saved.duration;
         if(fresh.related.isEmpty())fresh.related=new ArrayList<>(saved.related);
-        fresh.related.removeIf(v->(data.containsKey(v.key)&&data.get(v.key).hidden)||(v.adult&&!adultEnabled));
         return fresh;
     }
     private static Entry person(JSONObject o){

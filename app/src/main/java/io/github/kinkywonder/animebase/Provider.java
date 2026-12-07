@@ -52,6 +52,7 @@ final class Provider {
             if (oneOf(status,"ongoing","anons","released")) bit(args,"status",status,true);
             String kind=request.getQueryParameter("kind");
             if (oneOf(kind,"tv","ova","movie","ona","special","tv_special","music","cm","pv")) bit(args,"kind",kind,true);
+            else if ("1".equals(request.getQueryParameter("exclude_ona"))) bit(args,"kind","!ona",true);
             bit(args,"season",number(request.getQueryParameter("year"),1907,2199),true);
             bit(args,"genre",number(request.getQueryParameter("genre"),1,9999),true);
             if ("rx".equals(request.getQueryParameter("adult"))) bit(args,"rating","rx",true);
@@ -85,6 +86,8 @@ final class Provider {
     static String providerHost(String host) {
         return oneOf(host,DEFAULT,"shikimori.one")?host:DEFAULT;
     }
+
+    static final class InvalidQuery extends IOException { InvalidQuery(String message){super(message);} }
 
     static final class Picture {
         final String mime;
@@ -160,6 +163,7 @@ final class Provider {
                     url=new URL(url,location);
                     continue;
                 }
+                if(send!=null&&(status==400||status==422))throw new InvalidQuery("Provider status "+status);
                 if(status!=200)throw new IOException("Provider status "+status);
                 if(c.getContentLength()>limit)throw new IOException("Too much data");
                 try(InputStream in=c.getInputStream()){

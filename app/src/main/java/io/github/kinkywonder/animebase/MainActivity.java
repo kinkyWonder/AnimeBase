@@ -1,8 +1,12 @@
 package io.github.kinkywonder.animebase;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.content.res.ColorStateList;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -28,6 +32,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -81,6 +86,8 @@ public final class MainActivity extends Activity {
     private String page="home", collection="";
     private boolean showFilters=true, catalogWorking, catalogMore, catalogOffline, updatingSearch;
     private String catalogKey="";
+    private int enterDirection, nextReveal=-1;
+    private ValueAnimator filterHeight;
     private byte[] pendingExport;
     private EditText searchBox;
     private LinearLayout results, homeTabs, filters, nav;
@@ -108,6 +115,7 @@ public final class MainActivity extends Activity {
     private int scrollY(){return scroll==null?0:scroll.getScrollY();}
     void go(String next){
         if(!next.equals(page)){
+            enterDirection=1;
             scrolls.put(page,scrollY());
             if(rootPage(next))history.clear();else history.push(new Route(page,current,collection,scrollY()));
             page=next;
@@ -121,6 +129,7 @@ public final class MainActivity extends Activity {
         history.push(new Route(page,current,collection,scrollY()));
         current=entry;
         page="detail";
+        enterDirection=1;
         redraw(0);
         final String expected=entry.key;
         work.execute(()->{
@@ -137,7 +146,7 @@ public final class MainActivity extends Activity {
     void back(){
         closeKeyboard();
         if(!history.isEmpty()){
-            Route r=history.pop();page=r.page;current=r.entry;collection=r.collection;redraw(r.y);return;
+            Route r=history.pop();page=r.page;current=r.entry;collection=r.collection;enterDirection=-1;redraw(r.y);return;
         }
         if(!"home".equals(page)){go("home");return;}
         finish();
@@ -145,6 +154,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){back();}
     void refresh(){redraw(scrollY());}
     void invalidateCatalog(){
+        normalizeFormat();
         catalogKey="";
         if("home".equals(page))loadCatalog(false,true);
         fetchGenres();
@@ -152,14 +162,18 @@ public final class MainActivity extends Activity {
 
     private boolean light(){return "light".equals(repo.theme);}
     private int bg(){return light()?0xfffffbf4:BG;}
-    private int border(){return light()?0xffd2ccc3:LINE;}
+    private int border(){return light()?0xffded7cf:LINE;}
+    private void normalizeFormat(){if(repo.hideOna&&"ona".equals(kind))kind="";}
+    private int panel(){return light()?0xfff3ece4:0xff302c29;}
     private void redraw(int y){
+        cancelFilterHeight();
         ui.light=light();
+        final int direction=enterDirection;enterDirection=0;
         getWindow().setStatusBarColor(bg());
         getWindow().setNavigationBarColor(bg());
         getWindow().getDecorView().setSystemUiVisibility(light()?(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(android.os.Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0)):0);
         LinearLayout app=ui.column();
-        app.setBackground(ui.gradient(light()?0xfff7f2eb:0xff19191a,bg(),0,0));
+        app.setBackground(ui.gradient(light()?0xfff8f2ea:0xff242220,bg(),0,0));
         if("home".equals(page)){
             app.addView(makeHomeHeader(),ui.size(-1,-2));
         }else{
@@ -185,7 +199,14 @@ public final class MainActivity extends Activity {
             default:page="home";redraw(0);return;
         }
         final ScrollView owner=scroll;
-        if(y>0) owner.post(()->{if(scroll==owner)owner.scrollTo(0,y);});
+        if(y>0)owner.post(()->{if(scroll==owner)owner.scrollTo(0,y);});
+        if(direction!=0){
+            ui.enter(owner,7*direction,0);
+            if(nav!=null)for(int i=0;i<nav.getChildCount();i++){
+                View activeTab=nav.getChildAt(i);
+                if(activeTab.isSelected()){ui.enter(activeTab,3,20);break;}
+            }
+        }
     }
     private LinearLayout makeHomeHeader(){
         LinearLayout header=ui.column();header.setPadding(ui.dp(16),ui.dp(13),ui.dp(16),ui.dp(10));
@@ -197,10 +218,10 @@ public final class MainActivity extends Activity {
         searchBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
         searchBox.setPadding(ui.dp(13),0,ui.dp(13),0);
-        searchBox.setBackground(ui.gradient(light()?0xfff2ece4:0xff2a2a2c,light()?0xfffffaf2:0xff1d1d1f,16,border()));
+        searchBox.setBackground(ui.gradient(light()?0xfff0e9df:0xff342f2b,light()?0xfffffaf2:0xff292623,23,border()));
         searchRow.addView(searchBox,new LinearLayout.LayoutParams(0,ui.dp(51),1));
         FrameLayout tile=new FrameLayout(this);
-        tile.setBackground(ui.gradient(light()?0xffeee6da:0xff414145,light()?0xfff6f0e9:0xff242426,15,border()));ui.ripple(tile,15);
+        tile.setBackground(ui.gradient(light()?0xffefe8de:0xff474039,light()?0xfff6f0e9:0xff312c28,21,border()));ui.ripple(tile,21);
         tile.setContentDescription("Показать или скрыть фильтры");
         FrameLayout.LayoutParams graphic=new FrameLayout.LayoutParams(ui.dp(29),ui.dp(28),Gravity.CENTER);
         tile.addView(new Symbol("layers",TEXT),graphic);
@@ -209,13 +230,14 @@ public final class MainActivity extends Activity {
         header.addView(searchRow,ui.size(-1,-2));
         filters=ui.row();LinearLayout.LayoutParams fl=ui.size(-1,-2);fl.topMargin=ui.dp(8);header.addView(filters,fl);
         homeTabs=ui.row();LinearLayout.LayoutParams tabSize=ui.size(-1,44);tabSize.topMargin=ui.dp(8);header.addView(homeTabs,tabSize);
-        ui.on(tile,()->{showFilters=!showFilters;paintFilters();});
+        ui.on(tile,this::toggleFilters);
         searchBox.setOnEditorActionListener((v,a,event)->{closeKeyboard();return true;});
         searchBox.addTextChangedListener(new TextWatcher(){
             @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             @Override public void onTextChanged(CharSequence s,int start,int before,int count){
-                if(updatingSearch)return;query=s.toString();catalogTab=query.trim().isEmpty()?lastBrowse:2;
-                paintHomeNav();loadCatalog(false,false);
+                if(updatingSearch)return;query=s.toString();int next=query.trim().isEmpty()?lastBrowse:2;
+                if(next!=catalogTab){catalogTab=next;paintHomeNav();}
+                loadCatalog(false,false);
             }
             @Override public void afterTextChanged(Editable s){}
         });
@@ -225,6 +247,7 @@ public final class MainActivity extends Activity {
     }
     private void paintHomeNav(){
         if(homeTabs==null)return;
+        normalizeFormat();
         drawTabs(homeTabs,TAB_NAMES,catalogTab,index->{
             if(index!=2){
                 lastBrowse=index;query="";updatingSearch=true;searchBox.setText("");updatingSearch=false;
@@ -235,8 +258,52 @@ public final class MainActivity extends Activity {
         });
         paintFilters();
     }
+    private void cancelFilterHeight(){
+        if(filterHeight==null)return;
+        ValueAnimator old=filterHeight;filterHeight=null;old.cancel();
+    }
+    private void toggleFilters(){
+        showFilters=!showFilters;
+        if(filters==null)return;
+        final LinearLayout owner=filters;
+        if(!ui.motion()){paintFilters();return;}
+        final LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)owner.getLayoutParams();
+        final int fromHeight=owner.getVisibility()==View.VISIBLE?
+            (lp.height>=0?lp.height:owner.getHeight()):0;
+        final int fromGap=owner.getVisibility()==View.VISIBLE?lp.topMargin:0;
+        final float fromAlpha=owner.getVisibility()==View.VISIBLE?owner.getAlpha():.15f;
+        cancelFilterHeight();
+        if(showFilters){paintFilters();owner.setVisibility(View.VISIBLE);}
+        final int toHeight=showFilters?ui.dp(35):0,toGap=showFilters?ui.dp(8):0;
+        final float toAlpha=showFilters?1f:.15f;
+        ValueAnimator animation=ValueAnimator.ofFloat(0f,1f);
+        filterHeight=animation;
+        animation.setDuration(150);
+        animation.setInterpolator(new android.view.animation.PathInterpolator(.22f,.75f,.25f,1f));
+        animation.addUpdateListener(t->{
+            if(filterHeight!=t||filters!=owner)return;
+            float f=(float)t.getAnimatedValue();
+            lp.height=Math.round(fromHeight+(toHeight-fromHeight)*f);
+            lp.topMargin=Math.round(fromGap+(toGap-fromGap)*f);
+            owner.setLayoutParams(lp);
+            owner.setAlpha(fromAlpha+(toAlpha-fromAlpha)*f);
+        });
+        animation.addListener(new AnimatorListenerAdapter(){
+            @Override public void onAnimationEnd(Animator ended){
+                if(filterHeight!=ended||filters!=owner)return;
+                filterHeight=null;paintFilters();
+            }
+        });
+        lp.height=fromHeight;lp.topMargin=fromGap;owner.setLayoutParams(lp);owner.setAlpha(fromAlpha);
+        animation.start();
+    }
     private void paintFilters(){
         if(filters==null)return;
+        cancelFilterHeight();
+        normalizeFormat();
+        ui.settle(filters);
+        LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)filters.getLayoutParams();
+        lp.height=LinearLayout.LayoutParams.WRAP_CONTENT;lp.topMargin=ui.dp(8);filters.setLayoutParams(lp);
         filters.removeAllViews();
         filters.setVisibility(showFilters?View.VISIBLE:View.GONE);
         if(!showFilters)return;
@@ -245,7 +312,9 @@ public final class MainActivity extends Activity {
         if(knownGenres.isEmpty()){g.put("4","Комедия");g.put("8","Драма");g.put("10","Фэнтези");g.put("24","Фантастика");}
         else g.putAll(knownGenres);
         addFilter("Жанры",genre,g,v->{genre=v;catalogChanged();});
-        addFilter("Формат",kind,KINDS,v->{kind=v;catalogChanged();});
+        Map<String,String> formats=new LinkedHashMap<>(KINDS);
+        if(repo.hideOna)formats.remove("ona");
+        addFilter("Формат",kind,formats,v->{kind=v;catalogChanged();});
         Map<String,String> years=new LinkedHashMap<>();
         int first=java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)+4;
         for(int i=first;i>=1907;i--)years.put(String.valueOf(i),String.valueOf(i));
@@ -285,15 +354,17 @@ public final class MainActivity extends Activity {
         }
     }
     private void drawTabs(LinearLayout tabs,String[] labels,int active,Index picked){
+        Object previous=tabs.getTag();tabs.setTag(active);
         tabs.removeAllViews();tabs.setPadding(ui.dp(3),ui.dp(3),ui.dp(3),ui.dp(3));
-        tabs.setBackground(ui.shape(light()?0xffede7dd:0xff151516,13,border()));
+        tabs.setBackground(ui.shape(light()?0xffeee6dc:0xff25221f,19,border()));
         for(int i=0;i<labels.length;i++){
             int index=i;
             TextView b=ui.text(labels[i],11,i==active?TEXT:MUTED);
             b.setSingleLine(true);b.setEllipsize(TextUtils.TruncateAt.END);b.setGravity(Gravity.CENTER);
-            b.setBackground(ui.press(i==active?(light()?0xffddd5ca:0xff3a3a3d):Color.TRANSPARENT,9,i==active?border():0));
+            b.setBackground(ui.press(i==active?(light()?0xffe6dbcf:0xff403a35):Color.TRANSPARENT,15,i==active?border():0));
             b.setSelected(i==active);ui.on(b,()->picked.set(index));
             tabs.addView(b,new LinearLayout.LayoutParams(0,-1,1));
+            if(i==active&&previous instanceof Integer&&(int)previous!=active)ui.enter(b,3,0);
         }
     }
     private void fetchGenres(){
@@ -306,14 +377,15 @@ public final class MainActivity extends Activity {
     }
     private void loadCatalog(boolean append,boolean force){
         if(!"home".equals(page)||results==null)return;
+        normalizeFormat();
         String s=catalogTab==0?"ongoing":catalogTab==1?"anons":status;
         String q=catalogTab==2?query.trim():"";
         String y=year,k=kind,g=genre;
-        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.adultMode+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
+        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.adultMode+"\n"+repo.hideOna+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
         if(!append&&!force&&key.equals(catalogKey)){paintCatalog();return;}
         if(append&&(!catalogMore||catalogWorking))return;
         if(!append){
-            result.clear();catalogPage=1;catalogMore=false;catalogOffline=false;catalogKey=key;
+            result.clear();catalogPage=1;catalogMore=false;catalogOffline=false;catalogKey=key;nextReveal=-1;
         }
         catalogWorking=true;
         paintCatalog();
@@ -321,12 +393,13 @@ public final class MainActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         handler.postDelayed(()->work.execute(()->{
             List<NativeLibrary.Entry> found=null;int raw=0;
-            try {found=repo.search(s,q,y,k,g,requested);raw=repo.lastRawCount;}
+            try {found=repo.search(s,q,y,k,g,requested);raw=repo.currentPageRawCount();}
             catch(Exception ignored){}
             final List<NativeLibrary.Entry> values=found;final int rawCount=raw;
             runOnUiThread(()->{
                 if(isFinishing()||requestRound!=request)return;
                 catalogWorking=false;catalogOffline=values==null;
+                nextReveal=append?result.size():0;
                 if(values!=null){
                     for(NativeLibrary.Entry item:values){
                         if(result.stream().noneMatch(r->r.key.equals(item.key)))result.add(item);
@@ -348,18 +421,12 @@ public final class MainActivity extends Activity {
         String q=query.toLowerCase(Locale.ROOT);
         return catalogTab!=2||q.isEmpty()||(i.name()+" "+i.title+" "+i.original).toLowerCase(Locale.ROOT).contains(q);
     }
-    private boolean visible(NativeLibrary.Entry entry){return !entry.hidden&&(!entry.adult||repo.adultEnabled);}
+    private boolean visible(NativeLibrary.Entry entry){return repo.visible(entry);}
     private NativeLibrary.Entry freshest(NativeLibrary.Entry e){
         NativeLibrary.Entry saved=repo.find(e.key);return saved==null?e:saved;
     }
     private void paintCatalog(){
         if(results==null||!"home".equals(page))return;
-        results.removeAllViews();
-        if(catalogOffline){
-            addMessage(results,"Каталог недоступен. Ниже сохранённые результаты, если они есть.");
-            results.addView(ui.action("Повторить",()->loadCatalog(false,true)),ui.size(-1,43));
-            ui.gap(results,8);
-        }
         LinkedHashMap<String,NativeLibrary.Entry> display=new LinkedHashMap<>();
         if(catalogOffline||catalogTab==2&&!query.trim().isEmpty())
             for(NativeLibrary.Entry i:repo.entries())if(matchesSaved(i)&&visible(i))display.put(i.key,i);
@@ -367,8 +434,22 @@ public final class MainActivity extends Activity {
             NativeLibrary.Entry i=freshest(raw);
             if(visible(i))display.putIfAbsent(i.key,i);
         }
-        for(NativeLibrary.Entry i:display.values())addCard(results,i,false);
-        if(catalogWorking)addMessage(results,"Загружаем…");
+        if(catalogWorking&&!catalogOffline&&display.isEmpty()&&results.getChildCount()==1
+                &&"catalog-loading".equals(results.getChildAt(0).getTag()))return;
+        results.removeAllViews();
+        if(catalogOffline){
+            addMessage(results,"Каталог недоступен. Ниже сохранённые результаты, если они есть.");
+            results.addView(ui.action("Повторить",()->loadCatalog(false,true)),ui.size(-1,43));
+            ui.gap(results,8);
+        }
+        final int revealFrom=nextReveal;nextReveal=-1;
+        int order=0;
+        for(NativeLibrary.Entry i:display.values()){
+            View tile=addCard(results,i,false);
+            if(revealFrom>=0&&order>=revealFrom&&order<revealFrom+5)ui.enter(tile,5,(order-revealFrom)*25L);
+            order++;
+        }
+        if(catalogWorking)addLoading(results);
         else if(display.isEmpty()&&!catalogOffline)addMessage(results,"Ничего не найдено");
         if(catalogMore&&!catalogWorking)
             results.addView(ui.action("Показать ещё",()->loadCatalog(true,false)),ui.size(-1,44));
@@ -376,7 +457,7 @@ public final class MainActivity extends Activity {
     private void renderLists(){
         ui.heading(body,"Списки",43,9);
         LinearLayout tabs=ui.row();
-        drawTabs(tabs,repo.labels,listTab,n->{listTab=n;redraw(0);});
+        drawTabs(tabs,repo.labels,listTab,n->{if(listTab!=n){enterDirection=n>listTab?1:-1;listTab=n;redraw(0);}});
         body.addView(tabs,ui.size(-1,46));ui.gap(body,8);
         ArrayList<NativeLibrary.Entry> list=new ArrayList<>();
         int pending=0;
@@ -387,7 +468,7 @@ public final class MainActivity extends Activity {
         }
         if(pending>0){
             LinearLayout panel=ui.row();panel.setGravity(Gravity.CENTER_VERTICAL);
-            panel.setPadding(ui.dp(10),ui.dp(5),ui.dp(5),ui.dp(5));panel.setBackground(ui.shape(light()?0xffefe8de:0xff202022,13,border()));
+            panel.setPadding(ui.dp(10),ui.dp(5),ui.dp(5),ui.dp(5));panel.setBackground(ui.shape(panel(),19,border()));
             panel.addView(ui.text("Просмотрено без оценки: "+pending,12,MUTED),new LinearLayout.LayoutParams(0,-2,1));
             panel.addView(ui.action("Оценить",()->go("quick")),ui.size(-2,38));body.addView(panel,ui.size(-1,-2));ui.gap(body,7);
         }
@@ -405,6 +486,19 @@ public final class MainActivity extends Activity {
         sortEntries(list,sorts[listTab]);
         for(NativeLibrary.Entry i:list)addCard(body,i,true);
         if(list.isEmpty())addMessage(body,"Здесь пока нет тайтлов");
+    }
+    private void addLoading(LinearLayout into){
+        LinearLayout loading=ui.row();loading.setTag("catalog-loading");
+        loading.setPadding(ui.dp(10),ui.dp(11),ui.dp(10),ui.dp(11));
+        loading.setGravity(Gravity.CENTER_VERTICAL);
+        if(ui.motion()){
+            ProgressBar p=new ProgressBar(this,null,android.R.attr.progressBarStyleSmall);
+            p.setIndeterminateTintList(ColorStateList.valueOf(ui.ink(MUTED)));
+            LinearLayout.LayoutParams lp=ui.size(19,19);lp.rightMargin=ui.dp(9);loading.addView(p,lp);
+        }
+        TextView label=ui.text("Загружаем…",13,MUTED);
+        label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        loading.addView(label,ui.size(-1,-2));into.addView(loading,ui.size(-1,-2));
     }
     private void addMessage(LinearLayout view,String wording){
         TextView text=ui.text(wording,13,MUTED);text.setPadding(ui.dp(10),ui.dp(14),ui.dp(10),ui.dp(14));
@@ -460,9 +554,9 @@ public final class MainActivity extends Activity {
     private FrameLayout card(NativeLibrary.Entry item,boolean inList){
         FrameLayout surface=new FrameLayout(this);
         boolean planned=item.list==1;
-        surface.setBackground(ui.gradient(light()?0xfffffcf7:0xff242426,light()?0xffefe8de:0xff1a1a1c,14,border()));
+        surface.setBackground(ui.gradient(light()?0xfffffbf4:0xff342f2b,light()?0xffefe8de:0xff2a2724,20,border()));
         surface.setClipToOutline(true);
-        ui.ripple(surface,14);
+        ui.ripple(surface,20);
         LinearLayout line=ui.row();
         line.setGravity(Gravity.TOP);
         line.setPadding(ui.dp(8),ui.dp(8),ui.dp(40),ui.dp(8));
@@ -506,23 +600,24 @@ public final class MainActivity extends Activity {
             TextView badge=ui.text(label,rating?18:11,TEXT);
             badge.setTypeface(Typeface.create(ui.font(),Typeface.BOLD));
             badge.setPadding(ui.dp(7),ui.dp(3),ui.dp(7),ui.dp(3));
-            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffede2d7:0xff28282b,8,border()));
+            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffeee3d7:0xff36312d,11,border()));
             FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
             pos.rightMargin=ui.dp(repo.coverRight?37:11);pos.bottomMargin=ui.dp(planned?28:9);
             surface.addView(badge,pos);
         }
         TextView menu=ui.text("···",24,TEXT);
-        menu.setGravity(Gravity.CENTER);menu.setBackground(ui.press(Color.TRANSPARENT,8,0));
+        menu.setGravity(Gravity.CENTER);menu.setBackground(ui.press(Color.TRANSPARENT,13,0));
         menu.setContentDescription("Действия: "+item.name());
         FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(ui.dp(39),ui.dp(42),Gravity.TOP|Gravity.RIGHT);
         mp.rightMargin=ui.dp(2);mp.topMargin=ui.dp(1);surface.addView(menu,mp);
         ui.on(menu,()->cardMenu(menu,item));
         return surface;
     }
-    private void addCard(LinearLayout parent,NativeLibrary.Entry item,boolean inList){
+    private View addCard(LinearLayout parent,NativeLibrary.Entry item,boolean inList){
         int height=item.list==1?154:134;
-        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(8);
-        parent.addView(card(item,inList),p);
+        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(9);
+        FrameLayout tile=card(item,inList);parent.addView(tile,p);
+        return tile;
     }
     private void cardMenu(View anchor,NativeLibrary.Entry item){
         PopupMenu m=new PopupMenu(this,anchor);
@@ -601,7 +696,7 @@ public final class MainActivity extends Activity {
         ImageView v=new ImageView(this);
         v.setAdjustViewBounds(false);v.setScaleType(ImageView.ScaleType.FIT_CENTER);
         v.setLayoutParams(ui.size(widthDp,heightDp));
-        v.setBackground(ui.shape(0xff28282b,8,0xff464649));v.setClipToOutline(true);
+        v.setBackground(ui.shape(light()?0xffe7ded2:0xff322e2b,12,light()?0xffdfd5c9:0xff48413b));v.setClipToOutline(true);
         if(entry.poster==null||entry.poster.isEmpty())return v;
         String key=entry.poster;
         Bitmap cached=bitmaps.get(key);
@@ -613,7 +708,10 @@ public final class MainActivity extends Activity {
                 if(b!=null){
                     bitmaps.put(key,b);
                     runOnUiThread(()->{
-                        if(!isFinishing()&&key.equals(v.getTag()))v.setImageBitmap(b);
+                        if(!isFinishing()&&key.equals(v.getTag())){
+                            v.setImageBitmap(b);
+                            if(v.isAttachedToWindow())ui.enter(v,2,0);
+                        }
                     });
                 }
             }catch(Exception ignored){}
@@ -625,7 +723,7 @@ public final class MainActivity extends Activity {
         LinearLayout outer=ui.column();outer.setPadding(ui.dp(12),ui.dp(2),ui.dp(12),ui.dp(8));
         outer.setBackgroundColor(bg());
         nav=ui.row();nav.setPadding(ui.dp(4),ui.dp(4),ui.dp(4),ui.dp(4));
-        nav.setBackground(ui.gradient(light()?0xfff4eee6:0xff39393b,light()?0xffece4dc:0xff1e1e20,20,border()));
+        nav.setBackground(ui.gradient(light()?0xfff4eee6:0xff38332e,light()?0xffece4dc:0xff282522,26,border()));
         String active=page;
         if(!rootPage(active)){
             active="detail".equals(page)? history.stream().map(r->r.page).filter(this::rootPage).findFirst().orElse("lists"):
@@ -635,7 +733,7 @@ public final class MainActivity extends Activity {
             final String next=ROOT_PAGES[j];
             boolean currentTab=next.equals(active);
             LinearLayout tile=ui.column();tile.setGravity(Gravity.CENTER);
-            tile.setBackground(ui.press(currentTab?(light()?0xffded4c8:0xff48484c):Color.TRANSPARENT,14,currentTab?border():0));
+            tile.setBackground(ui.press(currentTab?(light()?0xffe6d9cd:0xff4b433d):Color.TRANSPARENT,21,currentTab?border():0));
             tile.setSelected(currentTab);tile.setContentDescription(ROOT_NAMES[j]);
             tile.addView(new Symbol(next,ui.ink(currentTab?TEXT:MUTED)),ui.size(17,17));
             ui.gap(tile,3);
@@ -723,6 +821,6 @@ public final class MainActivity extends Activity {
         View focus=getCurrentFocus();if(focus!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focus.getWindowToken(),0);
     }
     @Override protected void onDestroy(){
-        handler.removeCallbacksAndMessages(null);requestRound++;work.shutdownNow();images.shutdownNow();bitmaps.evictAll();super.onDestroy();
+        handler.removeCallbacksAndMessages(null);cancelFilterHeight();requestRound++;work.shutdownNow();images.shutdownNow();bitmaps.evictAll();super.onDestroy();
     }
 }

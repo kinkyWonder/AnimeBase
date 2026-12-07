@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160" role="img" aria-label="Логотип: две киноплёнки и свет">
+  <rect x="4" y="4" width="152" height="152" rx="37" fill="#141416" stroke="#313136" stroke-width="2"/>
+  <rect x="46" y="34" width="76" height="76" rx="15" fill="#26272c" stroke="#888b94" stroke-width="3"/>
+  <rect x="36" y="45" width="76" height="76" rx="15" fill="#1b1b1e" stroke="#ecebe9" stroke-width="4"/>
+  <path d="M75 61c2.6 13 8.5 18.8 21 21-12.5 2.2-18.4 8-21 21-2.6-13-8.5-18.8-21-21 12.5-2.2 18.4-8 21-21Z" fill="#ecebe9"/>
+  <path d="M58 120h32" fill="none" stroke="#8ab0ed" stroke-width="4" stroke-linecap="round"/>
+</svg>

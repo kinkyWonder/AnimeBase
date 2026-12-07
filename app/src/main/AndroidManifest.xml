@@ -7,6 +7,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Library"
         android:usesCleartextTraffic="false">
+        <provider
+            android:name=".ExportShareProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"

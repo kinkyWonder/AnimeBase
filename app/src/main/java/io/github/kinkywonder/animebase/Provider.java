@@ -22,7 +22,7 @@ import java.util.Locale;
 final class Provider {
     private static final String DEFAULT = "shikimori.io";
     private static final String UA = "AnimeBase/0.1 (https://github.com/kinkyWonder/AnimeBase)";
-    private static final int LIMIT = 18;
+    static final int LIMIT = 30;
     private static final int MAX_JSON = 3_000_000;
     private static final int MAX_POSTER = 4_000_000;
     private static final long IMAGE_BUDGET = 60_000_000;
@@ -54,6 +54,7 @@ final class Provider {
             if (oneOf(kind,"tv","ova","movie","ona","special","tv_special","music","cm","pv")) bit(args,"kind",kind,true);
             bit(args,"season",number(request.getQueryParameter("year"),1907,2199),true);
             bit(args,"genre",number(request.getQueryParameter("genre"),1,9999),true);
+            if ("rx".equals(request.getQueryParameter("adult"))) bit(args,"rating","rx",true);
             String search=request.getQueryParameter("q");
             if (search!=null && !search.trim().isEmpty()) {
                 search=search.trim();

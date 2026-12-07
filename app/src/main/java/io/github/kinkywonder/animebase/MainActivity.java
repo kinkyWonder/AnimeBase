@@ -1,169 +1,728 @@
 package io.github.kinkywonder.animebase;
 
-import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Build;
-import android.webkit.JavascriptInterface;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.LruCache;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.concurrent.Executors;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.Objects;
+
+import static io.github.kinkywonder.animebase.NativeUi.*;
 
 public final class MainActivity extends Activity {
-    private static final String ORIGIN = "catalog.local";
-    private static final int EXPORT_DOCUMENT = 27;
-    private static final int MAX_EXPORT_CHARS = 4_000_000;
-    private static final Map<String,String> CSP = headers(
-        "Cache-Control", "no-store",
-        "Content-Security-Policy",
-        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-        + "connect-src 'self'; img-src 'self' data:; font-src data:; frame-src 'none'; object-src 'none'; "
-        + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        "X-Content-Type-Options", "nosniff");
-    private WebView web;
-    private Provider provider;
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private static final String[] TAB_NAMES={"Онгоинги","Анонсы","Поиск"};
+    private static final String[] ROOT_NAMES={"Главная","Списки","Настройки"};
+    private static final String[] ROOT_PAGES={"home","lists","settings"};
+    private static final int EXPORT_CODE=27, PAGE_SIZE=NativeLibrary.PAGE_SIZE;
+    private static final Map<String,String> KINDS=new LinkedHashMap<>();
+    static {
+        KINDS.put("tv","TV");KINDS.put("movie","Фильм");KINDS.put("ova","OVA");KINDS.put("ona","ONA");
+        KINDS.put("special","Спецвыпуск");KINDS.put("tv_special","TV-спецвыпуск");KINDS.put("music","Клип");
+    }
+
+    NativeLibrary repo;
+    NativeUi ui;
+    LinearLayout body;
+    NativeLibrary.Entry current;
+    final ExecutorService work=Executors.newFixedThreadPool(3);
+    private final ExecutorService images=Executors.newFixedThreadPool(3);
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private final LruCache<String,Bitmap> bitmaps=new LruCache<String,Bitmap>(15*1024*1024){
+        @Override protected int sizeOf(String key,Bitmap image){return image.getAllocationByteCount();}
+    };
+    private final ArrayDeque<Route> history=new ArrayDeque<>();
+    private final Map<String,Integer> scrolls=new HashMap<>();
+    private final ArrayList<NativeLibrary.Entry> result=new ArrayList<>();
+    private Map<String,String> knownGenres=new LinkedHashMap<>();
+    private String genre="", kind="", year="", status="", query="";
+    private int catalogTab=0,lastBrowse=0,listTab=0,catalogPage=1,requestRound;
+    private final int[] sorts={0,0,0,0};
+    private final String[] listFilters={"","","",""};
+    private String page="home", collection="";
+    private boolean showFilters=true, catalogWorking, catalogMore, catalogOffline, updatingSearch;
+    private String catalogKey="";
     private byte[] pendingExport;
+    private EditText searchBox;
+    private LinearLayout results, homeTabs, filters, nav;
+    private ScrollView scroll;
 
-    @Override @SuppressLint({"SetJavaScriptEnabled","AddJavascriptInterface"})
-    protected void onCreate(Bundle state) {
-        super.onCreate(state);
-        provider = new Provider(getCacheDir());
-        web = new WebView(this);
-        web.setBackgroundColor(Color.rgb(16, 16, 17));
-        WebSettings settings = web.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        settings.setSupportMultipleWindows(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.setSafeBrowsingEnabled(true);
-        web.addJavascriptInterface(new ExportBridge(), "LocalFiles");
-        web.setWebViewClient(new WebViewClient() {
-            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return !local(request.getUrl()) || !"/app".equals(request.getUrl().getPath());
-            }
-            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                Uri u = request.getUrl();
-                if (!local(u) || !"GET".equals(request.getMethod())) return denied(403, "Denied");
-                String path=u.getPath();
-                try {
-                    if ("/app".equals(path)) {
-                        return new WebResourceResponse("text/html", "UTF-8", 200, "OK", CSP,
-                            getAssets().open("index.html"));
+    private static final class Route {
+        final String page, collection;
+        final NativeLibrary.Entry entry;
+        final int y;
+        Route(String p, NativeLibrary.Entry entry, String c,int y){page=p;this.entry=entry;collection=c;this.y=y;}
+    }
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        repo=new NativeLibrary(this);
+        ui=new NativeUi(this);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        refresh();
+        fetchGenres();
+    }
+
+    private boolean rootPage(String p){return "home".equals(p)||"lists".equals(p)||"settings".equals(p);}
+    private int scrollY(){return scroll==null?0:scroll.getScrollY();}
+    void go(String next){
+        if(!next.equals(page)){
+            scrolls.put(page,scrollY());
+            if(rootPage(next))history.clear();else history.push(new Route(page,current,collection,scrollY()));
+            page=next;
+            if("collections".equals(next))collection="";
+        }
+        closeKeyboard();
+        redraw(rootPage(page)?scrolls.getOrDefault(page,0):0);
+    }
+    void openDetail(NativeLibrary.Entry entry){
+        closeKeyboard();
+        history.push(new Route(page,current,collection,scrollY()));
+        current=entry;
+        page="detail";
+        redraw(0);
+        final String expected=entry.key;
+        work.execute(()->{
+            try{
+                NativeLibrary.Entry updated=repo.details(entry);
+                if(updated!=null)runOnUiThread(()->{
+                    if(!isFinishing()&&"detail".equals(page)&&current!=null&&expected.equals(current.key)){
+                        current=updated;refresh();
                     }
-                    if ("/catalog".equals(path) || "/details".equals(path) || "/genres".equals(path)) {
-                        return payload("application/json", 200, "OK", provider.data(u));
-                    }
-                    if ("/poster".equals(path)) {
-                        Provider.Picture picture = provider.picture(u.getQueryParameter("src"));
-                        if (picture==null) return denied(404, "Not Found");
-                        return payload(picture.mime, 200, "OK", picture.bytes);
-                    }
-                } catch (IOException | RuntimeException e) {
-                    return payload("application/json", 502, "Provider Unavailable",
-                        "{\"error\":\"catalog_unavailable\"}".getBytes(StandardCharsets.UTF_8));
-                }
-                return denied(404, "Not Found");
-            }
+                });
+            }catch(Exception ignored){/* Saved metadata remains visible when offline. */}
         });
-        setContentView(web);
-        web.loadUrl("https://"+ORIGIN+"/app");
+    }
+    void back(){
+        closeKeyboard();
+        if(!history.isEmpty()){
+            Route r=history.pop();page=r.page;current=r.entry;collection=r.collection;redraw(r.y);return;
+        }
+        if(!"home".equals(page)){go("home");return;}
+        finish();
+    }
+    @Override public void onBackPressed(){back();}
+    void refresh(){redraw(scrollY());}
+    void invalidateCatalog(){
+        catalogKey="";
+        if("home".equals(page))loadCatalog(false,true);
+        fetchGenres();
     }
 
-    private static Map<String,String> headers(String... entries) {
-        Map<String,String> map = new LinkedHashMap<>();
-        for (int i=0;i<entries.length;i+=2) map.put(entries[i],entries[i+1]);
-        return map;
+    private boolean light(){return "light".equals(repo.theme);}
+    private int bg(){return light()?0xfffffbf4:BG;}
+    private int border(){return light()?0xffd2ccc3:LINE;}
+    private void redraw(int y){
+        ui.light=light();
+        getWindow().setStatusBarColor(bg());
+        getWindow().setNavigationBarColor(bg());
+        getWindow().getDecorView().setSystemUiVisibility(light()?(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(android.os.Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0)):0);
+        LinearLayout app=ui.column();
+        app.setBackground(ui.gradient(light()?0xfff7f2eb:0xff19191a,bg(),0,0));
+        if("home".equals(page)){
+            app.addView(makeHomeHeader(),ui.size(-1,-2));
+        }else{
+            results=null;homeTabs=null;filters=null;searchBox=null;
+        }
+        scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        body=ui.column();
+        body.setPadding(ui.dp(16),ui.dp("home".equals(page)?3:14),ui.dp(16),ui.dp(12));
+        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
+        app.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        app.addView(makeNav(),ui.size(-1,-2));
+        setContentView(app);
+        switch(page){
+            case "home":results=body;loadCatalog(false,false);break;
+            case "lists":renderLists();break;
+            case "detail":NativeScreens.detail(this);break;
+            case "settings":NativeScreens.settings(this);break;
+            case "hidden":NativeScreens.hidden(this);break;
+            case "quick":NativeScreens.quick(this);break;
+            case "export":NativeScreens.export(this);break;
+            case "collections":renderCollections();break;
+            default:page="home";redraw(0);return;
+        }
+        final ScrollView owner=scroll;
+        if(y>0) owner.post(()->{if(scroll==owner)owner.scrollTo(0,y);});
     }
-
-    private static boolean local(Uri u) {
-        return "https".equals(u.getScheme()) && ORIGIN.equals(u.getHost()) &&
-            u.getPort()==-1 && u.getUserInfo()==null;
+    private LinearLayout makeHomeHeader(){
+        LinearLayout header=ui.column();header.setPadding(ui.dp(16),ui.dp(13),ui.dp(16),ui.dp(10));
+        LinearLayout searchRow=ui.row();
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchBox=new EditText(this);
+        searchBox.setSingleLine(true);searchBox.setTextColor(ui.ink(TEXT));searchBox.setHintTextColor(ui.ink(MUTED));
+        searchBox.setTypeface(ui.font());searchBox.setTextSize(15);searchBox.setHint("Поиск аниме");searchBox.setText(query);
+        searchBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        searchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        searchBox.setPadding(ui.dp(13),0,ui.dp(13),0);
+        searchBox.setBackground(ui.gradient(light()?0xfff2ece4:0xff2a2a2c,light()?0xfffffaf2:0xff1d1d1f,16,border()));
+        searchRow.addView(searchBox,new LinearLayout.LayoutParams(0,ui.dp(51),1));
+        FrameLayout tile=new FrameLayout(this);
+        tile.setBackground(ui.gradient(light()?0xffeee6da:0xff414145,light()?0xfff6f0e9:0xff242426,15,border()));ui.ripple(tile,15);
+        tile.setContentDescription("Показать или скрыть фильтры");
+        FrameLayout.LayoutParams graphic=new FrameLayout.LayoutParams(ui.dp(29),ui.dp(28),Gravity.CENTER);
+        tile.addView(new Symbol("layers",TEXT),graphic);
+        LinearLayout.LayoutParams tileSize=ui.size(52,51);tileSize.leftMargin=ui.dp(8);
+        searchRow.addView(tile,tileSize);
+        header.addView(searchRow,ui.size(-1,-2));
+        filters=ui.row();LinearLayout.LayoutParams fl=ui.size(-1,-2);fl.topMargin=ui.dp(8);header.addView(filters,fl);
+        homeTabs=ui.row();LinearLayout.LayoutParams tabSize=ui.size(-1,44);tabSize.topMargin=ui.dp(8);header.addView(homeTabs,tabSize);
+        ui.on(tile,()->{showFilters=!showFilters;paintFilters();});
+        searchBox.setOnEditorActionListener((v,a,event)->{closeKeyboard();return true;});
+        searchBox.addTextChangedListener(new TextWatcher(){
+            @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            @Override public void onTextChanged(CharSequence s,int start,int before,int count){
+                if(updatingSearch)return;query=s.toString();catalogTab=query.trim().isEmpty()?lastBrowse:2;
+                paintHomeNav();loadCatalog(false,false);
+            }
+            @Override public void afterTextChanged(Editable s){}
+        });
+        paintHomeNav();
+        header.setFocusableInTouchMode(true);
+        return header;
     }
-    private static WebResourceResponse denied(int status, String reason) {
-        return payload("text/plain", status, reason, new byte[0]);
+    private void paintHomeNav(){
+        if(homeTabs==null)return;
+        drawTabs(homeTabs,TAB_NAMES,catalogTab,index->{
+            if(index!=2){
+                lastBrowse=index;query="";updatingSearch=true;searchBox.setText("");updatingSearch=false;
+                searchBox.clearFocus();closeKeyboard();
+            }
+            catalogTab=index;
+            paintHomeNav();loadCatalog(false,false);
+        });
+        paintFilters();
     }
-    private static WebResourceResponse payload(String mime, int status, String reason, byte[] bytes) {
-        return new WebResourceResponse(mime, mime.startsWith("image/")?null:"UTF-8",
-            status, reason, headers("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
-            new ByteArrayInputStream(bytes));
-    }
-
-    public final class ExportBridge {
-        @JavascriptInterface
-        public void save(String body, String format) {
-            if (body==null || body.isEmpty() || body.length()>MAX_EXPORT_CHARS ||
-                !("csv".equals(format)||"jsonl".equals(format))) return;
-            final byte[] bytes=body.getBytes(StandardCharsets.UTF_8);
-            runOnUiThread(() -> {
-                if (pendingExport!=null || isFinishing()) return;
-                pendingExport=bytes;
-                Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("csv".equals(format)?"text/csv":"application/x-ndjson");
-                intent.putExtra(Intent.EXTRA_TITLE,"anime-library."+format);
-                try { startActivityForResult(intent, EXPORT_DOCUMENT); }
-                catch (RuntimeException e) { pendingExport=null; message("Не удалось открыть сохранение файла"); }
+    private void paintFilters(){
+        if(filters==null)return;
+        filters.removeAllViews();
+        filters.setVisibility(showFilters?View.VISIBLE:View.GONE);
+        if(!showFilters)return;
+        if(catalogTab==2)addFilter("Статус",status,ListChoice.status(),v->{status=v;catalogChanged();});
+        Map<String,String> g=new LinkedHashMap<>();
+        if(knownGenres.isEmpty()){g.put("4","Комедия");g.put("8","Драма");g.put("10","Фэнтези");g.put("24","Фантастика");}
+        else g.putAll(knownGenres);
+        addFilter("Жанры",genre,g,v->{genre=v;catalogChanged();});
+        addFilter("Формат",kind,KINDS,v->{kind=v;catalogChanged();});
+        Map<String,String> years=new LinkedHashMap<>();
+        int first=java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)+4;
+        for(int i=first;i>=1907;i--)years.put(String.valueOf(i),String.valueOf(i));
+        addFilter("Год",year,years,v->{year=v;catalogChanged();});
+        if(repo.adultEnabled){
+            Map<String,String> modes=new LinkedHashMap<>();
+            modes.put("normal","Обычные");modes.put("rx","Только 18+");
+            addFilter("Тип",("all".equals(repo.adultMode)?"":repo.adultMode),modes,v->{
+                repo.adultMode=v.isEmpty()?"all":v;repo.saveSettings();catalogChanged();
             });
         }
     }
-
-    @Override
-    protected void onActivityResult(int requestCode,int resultCode,Intent data) {
-        super.onActivityResult(requestCode,resultCode,data);
-        if (requestCode!=EXPORT_DOCUMENT) return;
-        byte[] bytes=pendingExport;
-        pendingExport=null;
-        if (resultCode!=RESULT_OK || data==null || data.getData()==null || bytes==null) return;
-        Uri uri=data.getData();
-        io.execute(() -> {
-            try (OutputStream out=getContentResolver().openOutputStream(uri,"wt")) {
-                if (out==null) throw new IOException("No output");
-                out.write(bytes);
-            } catch (IOException | RuntimeException e) {
-                message("Не удалось сохранить файл");
-                return;
+    private void catalogChanged(){paintFilters();loadCatalog(false,false);}
+    private void addFilter(String caption,String value,Map<String,String> options,Value picked){
+        final String label=options.getOrDefault(value,caption);
+        TextView button=ui.action(label+"  ▾",()->choose(caption,value,options,picked));
+        button.setSingleLine(true);button.setEllipsize(TextUtils.TruncateAt.END);button.setTextSize(11);
+        button.setPadding(ui.dp(5),0,ui.dp(5),0);button.setMinHeight(ui.dp(35));
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,ui.dp(35),1);
+        if(filters.getChildCount()>0)p.leftMargin=ui.dp(5);
+        filters.addView(button,p);
+    }
+    private interface Value{void set(String value);}
+    private interface Index{void set(int value);}
+    private void choose(String caption,String value,Map<String,String> options,Value picked){
+        ArrayList<String> keys=new ArrayList<>();keys.add("");keys.addAll(options.keySet());
+        ArrayList<String> names=new ArrayList<>();names.add("Все");names.addAll(options.values());
+        new AlertDialog.Builder(this).setTitle(caption)
+          .setSingleChoiceItems(names.toArray(new String[0]),Math.max(0,keys.indexOf(value)),(d,n)->{
+              d.dismiss();picked.set(keys.get(n));
+          }).setNegativeButton("Отмена",null).show();
+    }
+    private static final class ListChoice {
+        static Map<String,String> status(){
+            Map<String,String> m=new LinkedHashMap<>();m.put("ongoing","Онгоинг");m.put("anons","Анонс");
+            m.put("released","Вышло");return m;
+        }
+    }
+    private void drawTabs(LinearLayout tabs,String[] labels,int active,Index picked){
+        tabs.removeAllViews();tabs.setPadding(ui.dp(3),ui.dp(3),ui.dp(3),ui.dp(3));
+        tabs.setBackground(ui.shape(light()?0xffede7dd:0xff151516,13,border()));
+        for(int i=0;i<labels.length;i++){
+            int index=i;
+            TextView b=ui.text(labels[i],11,i==active?TEXT:MUTED);
+            b.setSingleLine(true);b.setEllipsize(TextUtils.TruncateAt.END);b.setGravity(Gravity.CENTER);
+            b.setBackground(ui.press(i==active?(light()?0xffddd5ca:0xff3a3a3d):Color.TRANSPARENT,9,i==active?border():0));
+            b.setSelected(i==active);ui.on(b,()->picked.set(index));
+            tabs.addView(b,new LinearLayout.LayoutParams(0,-1,1));
+        }
+    }
+    private void fetchGenres(){
+        work.execute(()->{try{
+            Map<String,String> data=repo.genres();
+            if(data!=null&&!data.isEmpty())runOnUiThread(()->{
+                if(!isFinishing()){knownGenres=new LinkedHashMap<>(data);if("home".equals(page))paintFilters();}
+            });
+        }catch(Exception ignored){}});
+    }
+    private void loadCatalog(boolean append,boolean force){
+        if(!"home".equals(page)||results==null)return;
+        String s=catalogTab==0?"ongoing":catalogTab==1?"anons":status;
+        String q=catalogTab==2?query.trim():"";
+        String y=year,k=kind,g=genre;
+        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.adultMode+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
+        if(!append&&!force&&key.equals(catalogKey)){paintCatalog();return;}
+        if(append&&(!catalogMore||catalogWorking))return;
+        if(!append){
+            result.clear();catalogPage=1;catalogMore=false;catalogOffline=false;catalogKey=key;
+        }
+        catalogWorking=true;
+        paintCatalog();
+        int request=++requestRound, requested=append?catalogPage+1:1;
+        handler.removeCallbacksAndMessages(null);
+        handler.postDelayed(()->work.execute(()->{
+            List<NativeLibrary.Entry> found=null;int raw=0;
+            try {found=repo.search(s,q,y,k,g,requested);raw=repo.lastRawCount;}
+            catch(Exception ignored){}
+            final List<NativeLibrary.Entry> values=found;final int rawCount=raw;
+            runOnUiThread(()->{
+                if(isFinishing()||requestRound!=request)return;
+                catalogWorking=false;catalogOffline=values==null;
+                if(values!=null){
+                    for(NativeLibrary.Entry item:values){
+                        if(result.stream().noneMatch(r->r.key.equals(item.key)))result.add(item);
+                    }
+                    catalogPage=requested;catalogMore=rawCount>=PAGE_SIZE;
+                }else{catalogMore=false;}
+                if("home".equals(page))paintCatalog();
+            });
+        }),append||q.isEmpty()?15:260);
+    }
+    private boolean matchesSaved(NativeLibrary.Entry i){
+        if(repo.adultEnabled&&("normal".equals(repo.adultMode)&&i.adult||"rx".equals(repo.adultMode)&&!i.adult))return false;
+        if(catalogTab==0&&!"ongoing".equals(i.status))return false;
+        if(catalogTab==1&&!"anons".equals(i.status))return false;
+        if(catalogTab==2&&!status.isEmpty()&&!status.equals(i.status))return false;
+        if(!year.isEmpty()&&!year.equals(i.year)||!kind.isEmpty()&&!kind.equals(i.kind))return false;
+        String genreLabel=knownGenres.get(genre);
+        if(genreLabel!=null&&!i.genres.contains(genreLabel))return false;
+        String q=query.toLowerCase(Locale.ROOT);
+        return catalogTab!=2||q.isEmpty()||(i.name()+" "+i.title+" "+i.original).toLowerCase(Locale.ROOT).contains(q);
+    }
+    private boolean visible(NativeLibrary.Entry entry){return !entry.hidden&&(!entry.adult||repo.adultEnabled);}
+    private NativeLibrary.Entry freshest(NativeLibrary.Entry e){
+        NativeLibrary.Entry saved=repo.find(e.key);return saved==null?e:saved;
+    }
+    private void paintCatalog(){
+        if(results==null||!"home".equals(page))return;
+        results.removeAllViews();
+        if(catalogOffline){
+            addMessage(results,"Каталог недоступен. Ниже сохранённые результаты, если они есть.");
+            results.addView(ui.action("Повторить",()->loadCatalog(false,true)),ui.size(-1,43));
+            ui.gap(results,8);
+        }
+        LinkedHashMap<String,NativeLibrary.Entry> display=new LinkedHashMap<>();
+        if(catalogOffline||catalogTab==2&&!query.trim().isEmpty())
+            for(NativeLibrary.Entry i:repo.entries())if(matchesSaved(i)&&visible(i))display.put(i.key,i);
+        for(NativeLibrary.Entry raw:result){
+            NativeLibrary.Entry i=freshest(raw);
+            if(visible(i))display.putIfAbsent(i.key,i);
+        }
+        for(NativeLibrary.Entry i:display.values())addCard(results,i,false);
+        if(catalogWorking)addMessage(results,"Загружаем…");
+        else if(display.isEmpty()&&!catalogOffline)addMessage(results,"Ничего не найдено");
+        if(catalogMore&&!catalogWorking)
+            results.addView(ui.action("Показать ещё",()->loadCatalog(true,false)),ui.size(-1,44));
+    }
+    private void renderLists(){
+        ui.heading(body,"Списки",43,9);
+        LinearLayout tabs=ui.row();
+        drawTabs(tabs,repo.labels,listTab,n->{listTab=n;redraw(0);});
+        body.addView(tabs,ui.size(-1,46));ui.gap(body,8);
+        ArrayList<NativeLibrary.Entry> list=new ArrayList<>();
+        int pending=0;
+        for(NativeLibrary.Entry i:repo.entries()){
+            if(!visible(i)||i.list!=listTab)continue;
+            if(listTab==0&&i.score<0)pending++;
+            if(matchList(i,listFilters[listTab]))list.add(i);
+        }
+        if(pending>0){
+            LinearLayout panel=ui.row();panel.setGravity(Gravity.CENTER_VERTICAL);
+            panel.setPadding(ui.dp(10),ui.dp(5),ui.dp(5),ui.dp(5));panel.setBackground(ui.shape(light()?0xffefe8de:0xff202022,13,border()));
+            panel.addView(ui.text("Просмотрено без оценки: "+pending,12,MUTED),new LinearLayout.LayoutParams(0,-2,1));
+            panel.addView(ui.action("Оценить",()->go("quick")),ui.size(-2,38));body.addView(panel,ui.size(-1,-2));ui.gap(body,7);
+        }
+        LinearLayout top=ui.row();top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(ui.text("Всего: "+list.size(),12,MUTED),new LinearLayout.LayoutParams(0,-2,1));
+        TextView filter=ui.action("Фильтр",this::listFilter);
+        TextView sort=ui.action("Сортировка",this::sortList);
+        top.addView(filter,ui.size(-2,37));
+        LinearLayout.LayoutParams sortParam=ui.size(-2,37);sortParam.leftMargin=ui.dp(5);top.addView(sort,sortParam);
+        body.addView(top,ui.size(-1,39));
+        TextView collections=ui.action("Коллекции",()->go("collections"));
+        LinearLayout.LayoutParams collectionParam=ui.size(-2,38);
+        collectionParam.topMargin=ui.dp(5);collectionParam.bottomMargin=ui.dp(8);
+        body.addView(collections,collectionParam);
+        sortEntries(list,sorts[listTab]);
+        for(NativeLibrary.Entry i:list)addCard(body,i,true);
+        if(list.isEmpty())addMessage(body,"Здесь пока нет тайтлов");
+    }
+    private void addMessage(LinearLayout view,String wording){
+        TextView text=ui.text(wording,13,MUTED);text.setPadding(ui.dp(10),ui.dp(14),ui.dp(10),ui.dp(14));
+        view.addView(text,ui.size(-1,-2));
+    }
+    private boolean matchList(NativeLibrary.Entry i,String f){
+        if(f.isEmpty()||f.length()<2)return true;
+        String t=f.substring(2);
+        return f.startsWith("c:")?i.collections.contains(t):f.startsWith("p:")?i.personal.contains(t):i.genres.contains(t);
+    }
+    private void listFilter(){
+        Map<String,String> opts=new LinkedHashMap<>();
+        for(NativeLibrary.Entry i:repo.entries()){
+            if(i.list!=listTab||!visible(i))continue;
+            for(String s:i.genres)opts.put("g:"+s,s);
+            for(String s:i.personal)opts.put("p:"+s,"Личный жанр: "+s);
+            for(String s:i.collections)opts.put("c:"+s,"Коллекция: "+s);
+        }
+        choose("Фильтр списка",listFilters[listTab],opts,v->{listFilters[listTab]=v;refresh();});
+    }
+    private void sortList(){
+        String[] params={"Оценка: выше сначала","Оценка: ниже сначала","Название: А–Я","Название: Я–А",
+           "Год: новые сначала","Год: старые сначала","Дата добавления: новые сначала","Дата добавления: старые сначала",
+           "Дата просмотра: новые сначала","Дата просмотра: старые сначала"};
+        if(listTab!=0)params=java.util.Arrays.copyOf(params,8);
+        new AlertDialog.Builder(this).setTitle("Сортировка")
+          .setSingleChoiceItems(params,sorts[listTab],(d,i)->{d.dismiss();sorts[listTab]=i;refresh();})
+          .setNegativeButton("Отмена",null).show();
+    }
+    private void sortEntries(List<NativeLibrary.Entry> all,int sort){
+        Comparator<NativeLibrary.Entry> names=Comparator.comparing(NativeLibrary.Entry::name,
+            java.text.Collator.getInstance(new Locale("ru")));
+        all.sort((a,b)->{
+            int compared=0;
+            switch(sort){
+                case 0:case 1:
+                    if((a.score<0)!=(b.score<0))return a.score<0?1:-1;
+                    compared=Double.compare((double)b.score/Math.max(1,b.scale),(double)a.score/Math.max(1,a.scale));break;
+                case 2:case 3:compared=names.compare(a,b);break;
+                case 4:case 5:
+                    if(a.year.isEmpty()!=b.year.isEmpty())return a.year.isEmpty()?1:-1;
+                    compared=b.year.compareTo(a.year);break;
+                case 6:case 7:
+                    if((a.addedAt==0)!=(b.addedAt==0))return a.addedAt==0?1:-1;
+                    compared=Long.compare(b.addedAt,a.addedAt);break;
+                case 8:case 9:
+                    if(a.watched.isEmpty()!=b.watched.isEmpty())return a.watched.isEmpty()?1:-1;
+                    compared=b.watched.compareTo(a.watched);break;
             }
+            return compared==0?names.compare(a,b):sort%2==0?compared:-compared;
+        });
+    }
+    private FrameLayout card(NativeLibrary.Entry item,boolean inList){
+        FrameLayout surface=new FrameLayout(this);
+        boolean planned=item.list==1;
+        surface.setBackground(ui.gradient(light()?0xfffffcf7:0xff242426,light()?0xffefe8de:0xff1a1a1c,14,border()));
+        surface.setClipToOutline(true);
+        ui.ripple(surface,14);
+        LinearLayout line=ui.row();
+        line.setGravity(Gravity.TOP);
+        line.setPadding(ui.dp(8),ui.dp(8),ui.dp(40),ui.dp(8));
+        View poster=poster(item,84,118);
+        LinearLayout.LayoutParams pp=ui.size(84,118);
+        LinearLayout content=ui.column();
+        content.setPadding(repo.coverRight?0:ui.dp(12),ui.dp(1),repo.coverRight?ui.dp(12):0,0);
+        if(repo.coverRight){
+            line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
+            line.addView(poster,pp);
+        }else{
+            line.addView(poster,pp);
+            line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
+        }
+        int titleSize="large".equals(repo.size)?26:"small".equals(repo.size)?20:23;
+        TextView title=ui.heading(item.name(),titleSize);title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
+        content.addView(title,ui.size(-1,-2));
+        LinearLayout.LayoutParams metaParams=ui.size(-1,-2);metaParams.topMargin=ui.dp(6);
+        String meta=format(item,!inList&&catalogTab==2);
+        TextView metadata=ui.text(meta,"large".equals(repo.size)?14:12,MUTED);
+        metadata.setSingleLine(true);metadata.setEllipsize(TextUtils.TruncateAt.END);
+        content.addView(metadata,metaParams);
+        TextView genreLine=ui.text(String.join(", ",item.genres),"large".equals(repo.size)?14:12,MUTED);
+        genreLine.setSingleLine(true);genreLine.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams gp=ui.size(-1,-2);gp.topMargin=ui.dp(3);content.addView(genreLine,gp);
+        FrameLayout.LayoutParams lineParam=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP);
+        if(planned)lineParam.bottomMargin=ui.dp(20);
+        surface.addView(line,lineParam);
+        ui.on(surface,()->openDetail(item));
+        surface.setContentDescription(item.name()+(item.list>=0&&item.list<repo.labels.length?", "+repo.labels[item.list]:""));
+        if(planned) {
+            TextView band=ui.text(repo.labels[1],11,0xffdce9ff);
+            band.setGravity(Gravity.CENTER);
+            band.setBackgroundColor(0x90314f85);
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,ui.dp(20),Gravity.BOTTOM);
+            surface.addView(band,lp);
+        }
+        boolean rating=inList&&item.score>=0;
+        if(rating||!inList&&!planned&&item.list>=0&&item.list<repo.labels.length){
+            String label=rating?item.score+" / "+item.scale:repo.labels[item.list];
+            TextView badge=ui.text(label,rating?18:11,TEXT);
+            badge.setTypeface(Typeface.create(ui.font(),Typeface.BOLD));
+            badge.setPadding(ui.dp(7),ui.dp(3),ui.dp(7),ui.dp(3));
+            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffede2d7:0xff28282b,8,border()));
+            FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
+            pos.rightMargin=ui.dp(repo.coverRight?37:11);pos.bottomMargin=ui.dp(planned?28:9);
+            surface.addView(badge,pos);
+        }
+        TextView menu=ui.text("···",24,TEXT);
+        menu.setGravity(Gravity.CENTER);menu.setBackground(ui.press(Color.TRANSPARENT,8,0));
+        menu.setContentDescription("Действия: "+item.name());
+        FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(ui.dp(39),ui.dp(42),Gravity.TOP|Gravity.RIGHT);
+        mp.rightMargin=ui.dp(2);mp.topMargin=ui.dp(1);surface.addView(menu,mp);
+        ui.on(menu,()->cardMenu(menu,item));
+        return surface;
+    }
+    private void addCard(LinearLayout parent,NativeLibrary.Entry item,boolean inList){
+        int height=item.list==1?154:134;
+        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(8);
+        parent.addView(card(item,inList),p);
+    }
+    private void cardMenu(View anchor,NativeLibrary.Entry item){
+        PopupMenu m=new PopupMenu(this,anchor);
+        for(int i=0;i<repo.labels.length;i++){
+            android.view.MenuItem action=m.getMenu().add(1,i,i,repo.labels[i]);
+            if(i==item.list)action.setCheckable(true).setChecked(true);
+        }
+        m.getMenu().add(2,20,20,"Не показывать никогда");
+        m.setOnMenuItemClickListener(it->{
+            if(it.getItemId()==20){repo.setHidden(item,true);message("Скрыто. Вернуть можно в настройках.");}
+            else{
+                item.list=it.getItemId();if(item.addedAt<=0)item.addedAt=System.currentTimeMillis();
+                repo.save(item);message("Список: "+repo.labels[item.list]);
+            }
+            refresh();return true;
+        });m.show();
+    }
+
+    private void renderCollections(){
+        ui.heading(body,collection.isEmpty()?"Коллекции":collection,38,10);
+        if(collection.isEmpty()){
+            body.addView(ui.action("Новая коллекция",()->editCollection("")),ui.size(-1,44));
+            ui.gap(body,9);
+            for(String name:repo.collectionNames()){
+                String chosen=name;
+                TextView t=ui.action(name,()->{collection=chosen;redraw(0);});t.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT);
+                LinearLayout.LayoutParams p=ui.size(-1,47);p.bottomMargin=ui.dp(5);body.addView(t,p);
+            }
+            return;
+        }
+        String chosen=collection;
+        LinearLayout actions=ui.row();
+        actions.addView(ui.action("← Коллекции",()->{collection="";redraw(0);}),new LinearLayout.LayoutParams(0,ui.dp(42),1));
+        actions.addView(ui.action("Переименовать",()->editCollection(chosen)),new LinearLayout.LayoutParams(0,ui.dp(42),1));
+        actions.addView(ui.action("Удалить",()->removeCollection(chosen)),new LinearLayout.LayoutParams(0,ui.dp(42),1));
+        body.addView(actions,ui.size(-1,43));ui.gap(body,10);
+        boolean found=false;
+        for(NativeLibrary.Entry entry:repo.entries())if(visible(entry)&&entry.collections.contains(chosen)){
+            addCard(body,entry,true);found=true;
+        }
+        if(!found)addMessage(body,"В коллекции пока нет тайтлов");
+    }
+    private void editCollection(String old){
+        EditText text=new EditText(this);text.setSingleLine(true);text.setTextColor(TEXT);text.setText(old);text.setSelection(old.length());
+        new AlertDialog.Builder(this).setTitle(old.isEmpty()?"Новая коллекция":"Переименовать коллекцию").setView(text)
+            .setPositiveButton("Сохранить",(d,w)->{
+                String n=text.getText().toString().trim();if(n.isEmpty()||n.length()>44){message("Название должно содержать от 1 до 44 символов");return;}
+                for(String e:repo.collectionNames())if(!e.equals(old)&&e.equalsIgnoreCase(n)){message("Коллекция уже существует");return;}
+                if(!old.isEmpty()){
+                    repo.collectionNames.remove(old);
+                    for(NativeLibrary.Entry i:repo.entries())if(i.collections.remove(old)){i.collections.add(n);repo.save(i);}
+                    collection=n;
+                }
+                if(!repo.collectionNames.contains(n))repo.collectionNames.add(n);
+                repo.saveSettings();refresh();
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void removeCollection(String name){
+        new AlertDialog.Builder(this).setTitle("Удалить коллекцию?").setMessage("Тайтлы и оценки останутся в списках.")
+            .setPositiveButton("Удалить",(d,w)->{
+                repo.collectionNames.remove(name);
+                for(NativeLibrary.Entry i:repo.entries())if(i.collections.remove(name))repo.save(i);
+                repo.saveSettings();collection="";refresh();
+            }).setNegativeButton("Отмена",null).show();
+    }
+    static String format(NativeLibrary.Entry i,boolean detailed){
+        String kind=KINDS.getOrDefault(i.kind,"");
+        String status=ListChoice.status().getOrDefault(i.status,"");
+        ArrayList<String> line=new ArrayList<>();
+        if(!i.year.isEmpty())line.add(i.year);
+        if(!kind.isEmpty())line.add(kind);
+        if(detailed&&!status.isEmpty())line.add(status);
+        return String.join(", ",line);
+    }
+    ImageView poster(NativeLibrary.Entry entry,int widthDp,int heightDp){
+        ImageView v=new ImageView(this);
+        v.setAdjustViewBounds(false);v.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        v.setLayoutParams(ui.size(widthDp,heightDp));
+        v.setBackground(ui.shape(0xff28282b,8,0xff464649));v.setClipToOutline(true);
+        if(entry.poster==null||entry.poster.isEmpty())return v;
+        String key=entry.poster;
+        Bitmap cached=bitmaps.get(key);
+        if(cached!=null){v.setImageBitmap(cached);return v;}
+        v.setTag(key);
+        images.execute(()->{
+            try {
+                Bitmap b=repo.poster(entry);
+                if(b!=null){
+                    bitmaps.put(key,b);
+                    runOnUiThread(()->{
+                        if(!isFinishing()&&key.equals(v.getTag()))v.setImageBitmap(b);
+                    });
+                }
+            }catch(Exception ignored){}
+        });
+        return v;
+    }
+
+    private LinearLayout makeNav(){
+        LinearLayout outer=ui.column();outer.setPadding(ui.dp(12),ui.dp(2),ui.dp(12),ui.dp(8));
+        outer.setBackgroundColor(bg());
+        nav=ui.row();nav.setPadding(ui.dp(4),ui.dp(4),ui.dp(4),ui.dp(4));
+        nav.setBackground(ui.gradient(light()?0xfff4eee6:0xff39393b,light()?0xffece4dc:0xff1e1e20,20,border()));
+        String active=page;
+        if(!rootPage(active)){
+            active="detail".equals(page)? history.stream().map(r->r.page).filter(this::rootPage).findFirst().orElse("lists"):
+              ("quick".equals(page)||"collections".equals(page))?"lists":"settings";
+        }
+        for(int j=0;j<ROOT_PAGES.length;j++){
+            final String next=ROOT_PAGES[j];
+            boolean currentTab=next.equals(active);
+            LinearLayout tile=ui.column();tile.setGravity(Gravity.CENTER);
+            tile.setBackground(ui.press(currentTab?(light()?0xffded4c8:0xff48484c):Color.TRANSPARENT,14,currentTab?border():0));
+            tile.setSelected(currentTab);tile.setContentDescription(ROOT_NAMES[j]);
+            tile.addView(new Symbol(next,ui.ink(currentTab?TEXT:MUTED)),ui.size(17,17));
+            ui.gap(tile,3);
+            TextView label=ui.text(ROOT_NAMES[j],11,currentTab?TEXT:MUTED);label.setGravity(Gravity.CENTER);
+            tile.addView(label,ui.size(-1,-2));ui.on(tile,()->go(next));
+            nav.addView(tile,new LinearLayout.LayoutParams(0,ui.dp(48),1));
+        }
+        outer.addView(nav,ui.size(-1,-2));
+        return outer;
+    }
+    private class Symbol extends View{
+        final String mode;final int color;final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);final Path p=new Path();
+        Symbol(String mode,int color){super(MainActivity.this);this.mode=mode;this.color=color;}
+        @Override public void onDraw(Canvas c){
+            super.onDraw(c);c.save();c.scale(getWidth()/20f,getHeight()/20f);
+            paint.setColor(color);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(1.45f);
+            paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeJoin(Paint.Join.ROUND);
+            p.reset();
+            switch (mode) {
+                case "home":
+                    p.moveTo(2,9);p.lineTo(10,3);p.lineTo(18,9);p.lineTo(18,17);p.lineTo(2,17);p.close();
+                    p.moveTo(8,17);p.lineTo(8,12);p.lineTo(12,12);p.lineTo(12,17);c.drawPath(p,paint);break;
+                case "lists":
+                    c.drawRoundRect(4,3,16,17,1.3f,1.3f,paint);
+                    c.drawLine(7,7,13,7,paint);c.drawLine(7,10,13,10,paint);c.drawLine(7,13,11,13,paint);break;
+                case "layers":
+                    c.translate(0.5f,-1);c.rotate(-15,10,10);
+                    paint.setStyle(Paint.Style.FILL);paint.setColor(0xff818185);c.drawRoundRect(4,8,17,18,2,2,paint);
+                    paint.setColor(0xffb3b3b8);c.drawRoundRect(3,5,16,15,2,2,paint);
+                    paint.setColor(0xff737378);paint.setStyle(Paint.Style.STROKE);
+                    c.drawLine(6,8,13,8,paint);c.drawLine(6,10,13,10,paint);c.drawLine(6,12,10,12,paint);break;
+                default:
+                    c.drawCircle(10,10,3,paint);
+                    for(int i=0;i<8;i++){c.drawLine(10,2,10,4,paint);c.rotate(45,10,10);}break;
+            }
+            c.restore();
+        }
+    }
+
+    void saveExport(String body,String format){
+        byte[] bytes=exportBytes(body,format);if(bytes==null||pendingExport!=null)return;
+        pendingExport=bytes;
+        Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(mime(format));intent.putExtra(Intent.EXTRA_TITLE,"anime-library."+format);
+        try{startActivityForResult(intent,EXPORT_CODE);}
+        catch(RuntimeException e){pendingExport=null;message("Не удалось открыть сохранение файла");}
+    }
+    void shareExport(String body,String format){
+        byte[] bytes=exportBytes(body,format);if(bytes==null)return;
+        work.execute(()->{
+            try{
+                Uri uri=ExportShareProvider.prepare(this,bytes,format);
+                runOnUiThread(()->{
+                    if(isFinishing())return;
+                    Intent send=new Intent(Intent.ACTION_SEND).setType(mime(format)).putExtra(Intent.EXTRA_STREAM,uri);
+                    send.setClipData(ClipData.newRawUri("Экспорт библиотеки",uri));
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send,"Поделиться файлом"));
+                });
+            }catch(IOException|RuntimeException e){message("Не удалось подготовить файл");}
+        });
+    }
+    private byte[] exportBytes(String body,String ext){
+        if(body==null||body.isEmpty()||!"csv".equals(ext)&&!"jsonl".equals(ext))return null;
+        byte[] bytes=body.getBytes(StandardCharsets.UTF_8);
+        if(bytes.length>8_000_000){message("Файл слишком большой. Экспортируй списки отдельно.");return null;}
+        return bytes;
+    }
+    private static String mime(String format){return "csv".equals(format)?"text/csv":"application/x-ndjson";}
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode!=EXPORT_CODE)return;
+        byte[] bytes=pendingExport;pendingExport=null;
+        if(resultCode!=RESULT_OK||data==null||data.getData()==null||bytes==null)return;
+        Uri uri=data.getData();
+        work.execute(()->{
+            try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
+                if(out==null)throw new IOException("No output");out.write(bytes);
+            }catch(IOException|RuntimeException e){message("Не удалось сохранить файл");return;}
             message("Файл сохранён");
         });
     }
-
-    private void message(String text) {
-        runOnUiThread(() -> Toast.makeText(this,text,Toast.LENGTH_SHORT).show());
+    void message(String text){runOnUiThread(()->{if(!isFinishing())Toast.makeText(this,text,Toast.LENGTH_SHORT).show();});}
+    private void closeKeyboard(){
+        View focus=getCurrentFocus();if(focus!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focus.getWindowToken(),0);
     }
-
-    @Override @SuppressWarnings("deprecation") public void onBackPressed() {
-        if (web!=null) {
-            web.evaluateJavascript("window.appBack ? window.appBack() : false",
-                value -> { if (!"true".equals(value)) finish(); });
-        } else finish();
-    }
-
-    @Override protected void onDestroy() {
-        if (web!=null) {
-            web.removeJavascriptInterface("LocalFiles");
-            web.destroy();
-            web=null;
-        }
-        io.shutdown();
-        super.onDestroy();
+    @Override protected void onDestroy(){
+        handler.removeCallbacksAndMessages(null);requestRound++;work.shutdownNow();images.shutdownNow();bitmaps.evictAll();super.onDestroy();
     }
 }

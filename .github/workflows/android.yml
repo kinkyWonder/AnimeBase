@@ -66,8 +66,13 @@ jobs:
         run: |
           APK=app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
-          unzip -p "$APK" assets/index.html > "$RUNNER_TEMP/animebase-index.html"
-          test -s "$RUNNER_TEMP/animebase-index.html"
+          unzip -tq "$APK"
+          zipinfo -1 "$APK" > "$RUNNER_TEMP/animebase-apk-files.txt"
+          grep -Fxq 'classes.dex' "$RUNNER_TEMP/animebase-apk-files.txt"
+          if grep -Eq '^assets/(index\.html|.*\.js)$' "$RUNNER_TEMP/animebase-apk-files.txt"; then
+            echo "A WebView UI asset was accidentally bundled in the native build." >&2
+            exit 1
+          fi
           mkdir -p dist
           cp "$APK" dist/animebase-preview.apk
           cd dist
@@ -107,7 +112,7 @@ jobs:
           tag="$GITHUB_REF_NAME"
           target=(--verify-tag)
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-            tag=v0.1.0-alpha.1
+            tag=v0.1.1-alpha.1
             if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               echo "The first preview already exists."
               exit 0

@@ -1,0 +1,60 @@
+// Requires Playwright; exercises prod UI against a Shikimori-shape fixture.
+const {chromium}=require('playwright');
+const {readFile}=require('node:fs/promises');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+(async()=>{
+ const options={headless:true,args:['--no-sandbox']};if(process.env.CHROME_BIN)options.executablePath=process.env.CHROME_BIN;
+ const browser=await chromium.launch(options);
+ const c=await browser.newContext({viewport:{width:390,height:844},locale:'ru-RU'});
+ await c.addInitScript(()=>{window.LocalFiles={save:(body,kind)=>{window.savedExport={body,kind}}}});
+ const html=await readFile(path.join(__dirname,'../src/main/assets/index.html'),'utf8');
+ const mock=(id,name,status,more={})=>({id:String(id),russian:name,name,japanese:'サンプル',kind:'tv',status,rating:'pg_13',airedOn:{year:2026},poster:{originalUrl:'https://shikimori.io/uploads/poster/animes/'+id+'/poster.jpeg'},genres:[{id:'4',name:'Comedy',russian:'Комедия'}],...more});
+ const a=mock(23,'Северная станция','ongoing'),b=mock(29,'Море','ongoing'),linked=mock(25,'Северная станция: спецвыпуск','released');
+ const c2=mock(44,'Анонс в каталоге','anons');const gone=mock(51,'Скрытый рейтинг','ongoing',{rating:'rx'});
+ const detail={...a,description:'[anime=25]Фрагмент[/anime] & <script>не исполняется</script>',episodes:12,duration:25,related:[{anime:linked}]};
+ let requests=[],err=[];
+ await c.route('**/*',async r=>{
+  const u=new URL(r.request().url());if(u.hostname!=='catalog.local')return r.abort();
+  if(u.pathname==='/app')return r.fulfill({contentType:'text/html',body:html});
+  if(u.pathname==='/genres')return r.fulfill({json:[{id:4,russian:'Комедия',entry_type:'Anime'}]});
+  if(u.pathname==='/poster')return r.fulfill({status:404});
+  requests.push([u.pathname,u.searchParams.toString()]);
+  if(u.pathname==='/details')return r.fulfill({json:{data:{animes:[u.searchParams.get('id')==='23'?detail:linked]}}});
+  if(u.pathname==='/catalog'){
+   let entries=u.searchParams.get('status')==='anons'?[c2]:u.searchParams.get('q')?[a]:[a,b,gone];
+   return r.fulfill({json:{data:{animes:entries}}});
+  }
+  return r.fulfill({status:404});
+ });
+ const p=await c.newPage();p.on('pageerror',e=>err.push(e.message));
+ const button=(name)=>p.getByRole('button',{name,exact:true});
+ const row=p.locator('.rowCore');
+ const menu=(name)=>button('Действия: '+name);
+ await p.goto('https://catalog.local/app');await p.getByText('Северная станция',{exact:true}).waitFor();assert.equal(await row.count(),2);
+ assert.equal(await p.getByText('Скрытый рейтинг',{exact:true}).count(),0);
+ await button('Анонсы').click();await p.getByText('Анонс в каталоге',{exact:true}).waitFor();
+ await p.getByRole('searchbox').fill('станция');await p.getByText('Северная станция',{exact:true}).waitFor();
+ assert.equal(await button('Поиск').getAttribute('aria-pressed'),'true');
+ await menu('Северная станция').click();await button('Просмотрено').click();
+ await button('Списки').click();await button('Оценить').click();await button('7 из 10').click();
+ await button('← Списки').click();assert.ok((await row.first().innerText()).includes('7 / 10'));
+ await row.first().click();
+ await p.getByRole('heading',{name:'Связанные релизы'}).waitFor();
+ assert.equal(await p.locator('.relatedItem img').count(),1);
+ assert.ok((await p.locator('.releaseFacts').innerText()).includes('12 эп.'));
+ await p.locator('summary').click();await p.locator('[name=liked]').fill('Заметка');
+ await p.locator('[name=new_collections]').fill('Примеры');await p.locator('[name=new_personal]').fill('Приключения');
+ await button('Сохранить').click();
+ assert.ok((await p.locator('.releaseInfo').innerText()).includes('Приключения'));
+ await button('← Назад').click();await menu('Северная станция').click();await button('Не показывать никогда').click();
+ assert.equal(await row.count(),0);
+ await p.reload();await p.waitForTimeout(500);assert.equal(await p.getByText('Северная станция',{exact:true}).count(),0);
+ await button('Настройки').click();await p.getByRole('button',{name:/Скрытые тайтлы/}).click();await button('Вернуть').click();
+ await button('Списки').click();await row.first().waitFor();assert.ok((await row.first().innerText()).includes('7 / 10'));
+ await button('Настройки').click();await p.getByRole('button',{name:/Экспорт списков/}).click();await p.locator('[name=rating]').check();await p.locator('[name=comments]').check();await p.locator('[name=collections]').check();await button('Скачать файл').click();
+ const saved=await p.evaluate(()=>window.savedExport);const json=JSON.parse(saved.body);
+ assert.deepEqual(json.rating,{value:7,max:10});assert.equal(json.liked,'Заметка');assert.deepEqual(json.collections,['Примеры']);
+ assert.deepEqual(err,[]);assert.ok(requests.some(([path])=>path==='/details'));
+ await browser.close();console.log('PASS production catalog, tabs, RX exclusion, stars, related posters, personal data, hide persistence and export');
+})().catch(err=>{console.error(err);process.exit(1)});

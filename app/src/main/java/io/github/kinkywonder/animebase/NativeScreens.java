@@ -64,16 +64,16 @@ final class NativeScreens {
     }
     private static void present(MainActivity a,AlertDialog d){
         d.show();
-        if(d.getWindow()!=null)d.getWindow().setBackgroundDrawable(new InsetDrawable(a.ui.shape(panel(a),25,line(a)),dp(a,17)));
+        if(d.getWindow()!=null)d.getWindow().setBackgroundDrawable(new InsetDrawable(a.ui.shape(panel(a),30,0),dp(a,17)));
         if(d.getListView()!=null)d.getListView().setSelector(a.ui.press(Color.TRANSPARENT,13,Color.TRANSPARENT));
         for(int key:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_NEUTRAL}){
-            TextView b=d.getButton(key);if(b==null)continue;b.setTextColor(textColor(a));b.setAllCaps(false);
+            TextView b=d.getButton(key);if(b==null)continue;b.setTextColor(textColor(a));b.setTypeface(a.ui.strong());b.setAllCaps(false);
             touch(a,b,Color.TRANSPARENT,13,Color.TRANSPARENT);
         }
     }
     private static LinearLayout surface(MainActivity a,LinearLayout parent){
         LinearLayout l=col(a);pad(a,l,7,3);l.setBackground(a.ui.gradient(
-            "light".equals(a.repo.theme)?0xfffffcf7:0xff232325,panel(a),23,line(a)));add(parent,l);return l;
+            "light".equals(a.repo.theme)?0xfffffcf7:0xff232325,panel(a),30,0));add(parent,l);return l;
     }
     private static void lastSeparatorOff(LinearLayout l){
         if(l.getChildCount()==0)return;
@@ -99,7 +99,7 @@ final class NativeScreens {
     }
     private static TextView action(MainActivity a,String s,Runnable run){
         TextView v=txt(a,s,14,textColor(a));v.setGravity(Gravity.CENTER);v.setMinHeight(dp(a,44));pad(a,v,10,7);
-        touch(a,v,panel(a),17,line(a));a.ui.on(v,run);return v;
+        v.setTypeface(a.ui.strong());touch(a,v,panel(a),99,0);a.ui.on(v,run);return v;
     }
     private static void backTitle(MainActivity a,String text){
         TextView b=action(a,"← Назад",a::back);LinearLayout.LayoutParams p=lp(-2,-2);a.body.addView(b,p);
@@ -118,7 +118,7 @@ final class NativeScreens {
     private interface Accept {void run(String text);}
     private static void edit(MainActivity a,String header,String existing,String hint,Accept okay){
         LinearLayout layer=col(a);pad(a,layer,20,5);EditText field=new EditText(a);
-        field.setTextColor(textColor(a));field.setHintTextColor(muted(a));field.setTextSize(size(a,15));
+        field.setTextColor(textColor(a));field.setHintTextColor(muted(a));field.setTextSize(size(a,15));field.setTypeface(a.ui.font());
         field.setSingleLine(true);field.setHint(hint);field.setText(safe(existing));field.selectAll();add(layer,field);
         present(a,dialog(a).setTitle(header).setView(layer).setNegativeButton("Отмена",null)
             .setPositiveButton("Сохранить",(d,w)->okay.run(field.getText().toString().trim())).create());
@@ -131,7 +131,7 @@ final class NativeScreens {
     static void detail(MainActivity a){
         Entry i=a.current;if(i==null)return;
         FrameLayout hero=new FrameLayout(a);
-        hero.setBackground(a.ui.shape(panel(a),25,line(a)));hero.setClipToOutline(true);
+        hero.setBackground(a.ui.shape(panel(a),30,0));hero.setClipToOutline(true);
         if(!safe(i.poster).isEmpty()){
             ImageView backdrop=a.poster(i,350,245);backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
             backdrop.setAlpha(.31f);backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);

@@ -26,13 +26,16 @@ final class NativeUi {
     boolean light;
     private long checkedMotionAt=-999;
     private boolean settingsAllowMotion=true;
-    private final Typeface sans,serif;
+    private final Typeface sans,strong,serif;
     NativeUi(Context context){
         this.context=context;
-        Typeface a,b;
-        try{a=Typeface.createFromAsset(context.getAssets(),"fonts/onest.ttf");}catch(RuntimeException e){a=Typeface.DEFAULT;}
-        try{b=Typeface.createFromAsset(context.getAssets(),"fonts/cormorant.ttf");}catch(RuntimeException e){b=Typeface.SERIF;}
-        sans=a;serif=b;
+        sans=asset("nunito-regular.ttf",Typeface.DEFAULT);
+        strong=asset("nunito-semibold.ttf",Typeface.DEFAULT_BOLD);
+        serif=asset("cormorant.ttf",Typeface.SERIF);
+    }
+    private Typeface asset(String file,Typeface fallback){
+        try{return Typeface.createFromAsset(context.getAssets(),"fonts/"+file);}
+        catch(RuntimeException e){return fallback;}
     }
     int dp(float x){return Math.round(x*context.getResources().getDisplayMetrics().density);}
     int ink(int color){return !light?color:color==TEXT?0xff1d1b19:color==MUTED?0xff625d58:color;}
@@ -41,12 +44,13 @@ final class NativeUi {
         t.setTextColor(ink(color));t.setTypeface(sans);t.setIncludeFontPadding(false);return t;
     }
     TextView heading(String value,float size){
-        TextView t=text(value,size,TEXT);t.setTypeface(Typeface.create(serif,Typeface.BOLD));return t;
+        TextView t=text(value,size,TEXT);t.setTypeface(serif);return t;
     }
     Typeface font(){return sans;}
+    Typeface strong(){return strong;}
     TextView action(String label,Runnable action){
-        TextView t=text(label,13,TEXT);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(44));t.setPadding(dp(9),0,dp(9),0);
-        t.setBackground(press(light?0xffeee6dc:0xff302c29,17,light?0xffd2ccc3:LINE));on(t,action);return t;
+        TextView t=text(label,13,TEXT);t.setTypeface(strong);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(44));t.setPadding(dp(9),0,dp(9),0);
+        t.setBackground(press(light?0xffeee6dc:0xff302c29,99,0));on(t,action);return t;
     }
     // Non-consuming touch listener: Android View owns performClick, keyboard and accessibility.
     @android.annotation.SuppressLint("ClickableViewAccessibility")

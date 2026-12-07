@@ -112,7 +112,7 @@ jobs:
           tag="$GITHUB_REF_NAME"
           target=(--verify-tag)
           if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
-            tag=v0.1.2-alpha.1
+            tag=v0.1.3-alpha.1
             if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               echo "The first preview already exists."
               exit 0

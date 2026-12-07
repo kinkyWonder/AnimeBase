@@ -13,7 +13,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -217,11 +216,16 @@ public final class MainActivity extends Activity {
         searchBox.setTypeface(ui.font());searchBox.setTextSize(15);searchBox.setHint("Поиск аниме");searchBox.setText(query);
         searchBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
-        searchBox.setPadding(ui.dp(13),0,ui.dp(13),0);
-        searchBox.setBackground(ui.gradient(light()?0xfff0e9df:0xff342f2b,light()?0xfffffaf2:0xff292623,23,border()));
-        searchRow.addView(searchBox,new LinearLayout.LayoutParams(0,ui.dp(51),1));
+        searchBox.setPadding(ui.dp(43),0,ui.dp(15),0);
+        searchBox.setBackground(ui.gradient(light()?0xfff0e9df:0xff342f2b,light()?0xfffffaf2:0xff292623,99,0));
+        FrameLayout searchField=new FrameLayout(this);
+        searchField.addView(searchBox,new FrameLayout.LayoutParams(-1,-1));
+        FrameLayout.LayoutParams lens=new FrameLayout.LayoutParams(ui.dp(18),ui.dp(18),Gravity.CENTER_VERTICAL|Gravity.START);
+        lens.setMarginStart(ui.dp(16));
+        searchField.addView(new Symbol("search",ui.ink(MUTED)),lens);
+        searchRow.addView(searchField,new LinearLayout.LayoutParams(0,ui.dp(51),1));
         FrameLayout tile=new FrameLayout(this);
-        tile.setBackground(ui.gradient(light()?0xffefe8de:0xff474039,light()?0xfff6f0e9:0xff312c28,21,border()));ui.ripple(tile,21);
+        tile.setBackground(ui.gradient(light()?0xffefe8de:0xff474039,light()?0xfff6f0e9:0xff312c28,99,0));ui.ripple(tile,99);
         tile.setContentDescription("Показать или скрыть фильтры");
         FrameLayout.LayoutParams graphic=new FrameLayout.LayoutParams(ui.dp(29),ui.dp(28),Gravity.CENTER);
         tile.addView(new Symbol("layers",TEXT),graphic);
@@ -355,16 +359,30 @@ public final class MainActivity extends Activity {
     }
     private void drawTabs(LinearLayout tabs,String[] labels,int active,Index picked){
         Object previous=tabs.getTag();tabs.setTag(active);
-        tabs.removeAllViews();tabs.setPadding(ui.dp(3),ui.dp(3),ui.dp(3),ui.dp(3));
-        tabs.setBackground(ui.shape(light()?0xffeee6dc:0xff25221f,19,border()));
+        tabs.removeAllViews();
         for(int i=0;i<labels.length;i++){
             int index=i;
-            TextView b=ui.text(labels[i],11,i==active?TEXT:MUTED);
+            boolean selected=i==active;
+            FrameLayout chip=new FrameLayout(this);
+            chip.setSelected(selected);
+            chip.setBackground(ui.press(Color.TRANSPARENT,22,0));
+            chip.setContentDescription(labels[i]);
+            TextView b=ui.text(labels[i],labels.length>3?12:13,selected?TEXT:MUTED);
+            if(selected)b.setTypeface(ui.strong());
             b.setSingleLine(true);b.setEllipsize(TextUtils.TruncateAt.END);b.setGravity(Gravity.CENTER);
-            b.setBackground(ui.press(i==active?(light()?0xffe6dbcf:0xff403a35):Color.TRANSPARENT,15,i==active?border():0));
-            b.setSelected(i==active);ui.on(b,()->picked.set(index));
-            tabs.addView(b,new LinearLayout.LayoutParams(0,-1,1));
-            if(i==active&&previous instanceof Integer&&(int)previous!=active)ui.enter(b,3,0);
+            b.setPadding(ui.dp(2),0,ui.dp(2),ui.dp(5));
+            b.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            chip.addView(b,new FrameLayout.LayoutParams(-1,-1));
+            if(selected){
+                View dash=new View(this);
+                dash.setBackground(ui.shape(ui.ink(MUTED),5,0));
+                FrameLayout.LayoutParams marker=new FrameLayout.LayoutParams(ui.dp(22),ui.dp(3),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+                marker.bottomMargin=ui.dp(3);
+                chip.addView(dash,marker);
+            }
+            ui.on(chip,()->picked.set(index));
+            tabs.addView(chip,new LinearLayout.LayoutParams(0,-1,1));
+            if(selected&&previous instanceof Integer&&(int)previous!=active)ui.enter(chip,3,0);
         }
     }
     private void fetchGenres(){
@@ -468,7 +486,7 @@ public final class MainActivity extends Activity {
         }
         if(pending>0){
             LinearLayout panel=ui.row();panel.setGravity(Gravity.CENTER_VERTICAL);
-            panel.setPadding(ui.dp(10),ui.dp(5),ui.dp(5),ui.dp(5));panel.setBackground(ui.shape(panel(),19,border()));
+            panel.setPadding(ui.dp(15),ui.dp(5),ui.dp(5),ui.dp(5));panel.setBackground(ui.shape(panel(),99,0));
             panel.addView(ui.text("Просмотрено без оценки: "+pending,12,MUTED),new LinearLayout.LayoutParams(0,-2,1));
             panel.addView(ui.action("Оценить",()->go("quick")),ui.size(-2,38));body.addView(panel,ui.size(-1,-2));ui.gap(body,7);
         }
@@ -552,18 +570,26 @@ public final class MainActivity extends Activity {
         });
     }
     private FrameLayout card(NativeLibrary.Entry item,boolean inList){
-        FrameLayout surface=new FrameLayout(this);
+        FrameLayout surface=new FrameLayout(this){
+            private final Path mask=new Path();
+            @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+                super.onSizeChanged(w,h,oldW,oldH);
+                mask.reset();float r=ui.dp(30);mask.addRoundRect(0,0,w,h,r,r,Path.Direction.CW);
+            }
+            @Override protected void dispatchDraw(Canvas canvas){
+                int save=canvas.save();canvas.clipPath(mask);super.dispatchDraw(canvas);canvas.restoreToCount(save);
+            }
+        };
         boolean planned=item.list==1;
-        surface.setBackground(ui.gradient(light()?0xfffffbf4:0xff342f2b,light()?0xffefe8de:0xff2a2724,20,border()));
-        surface.setClipToOutline(true);
-        ui.ripple(surface,20);
+        surface.setBackground(ui.gradient(light()?0xfffffbf4:0xff342f2b,light()?0xffefe8de:0xff2a2724,30,0));
+        ui.ripple(surface,30);
         LinearLayout line=ui.row();
         line.setGravity(Gravity.TOP);
-        line.setPadding(ui.dp(8),ui.dp(8),ui.dp(40),ui.dp(8));
-        View poster=poster(item,84,118);
+        line.setPadding(ui.dp(10),ui.dp(9),ui.dp(42),ui.dp(9));
+        View poster=poster(item,84,118,20,true);
         LinearLayout.LayoutParams pp=ui.size(84,118);
         LinearLayout content=ui.column();
-        content.setPadding(repo.coverRight?0:ui.dp(12),ui.dp(1),repo.coverRight?ui.dp(12):0,0);
+        content.setPadding(repo.coverRight?0:ui.dp(14),ui.dp(4),repo.coverRight?ui.dp(14):0,0);
         if(repo.coverRight){
             line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
             line.addView(poster,pp);
@@ -571,10 +597,10 @@ public final class MainActivity extends Activity {
             line.addView(poster,pp);
             line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
         }
-        int titleSize="large".equals(repo.size)?26:"small".equals(repo.size)?20:23;
-        TextView title=ui.heading(item.name(),titleSize);title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
+        int titleSize="large".equals(repo.size)?22:"small".equals(repo.size)?17:20;
+        TextView title=ui.text(item.name(),titleSize,TEXT);title.setTypeface(ui.strong());title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
         content.addView(title,ui.size(-1,-2));
-        LinearLayout.LayoutParams metaParams=ui.size(-1,-2);metaParams.topMargin=ui.dp(6);
+        LinearLayout.LayoutParams metaParams=ui.size(-1,-2);metaParams.topMargin=ui.dp(4);
         String meta=format(item,!inList&&catalogTab==2);
         TextView metadata=ui.text(meta,"large".equals(repo.size)?14:12,MUTED);
         metadata.setSingleLine(true);metadata.setEllipsize(TextUtils.TruncateAt.END);
@@ -597,25 +623,27 @@ public final class MainActivity extends Activity {
         boolean rating=inList&&item.score>=0;
         if(rating||!inList&&!planned&&item.list>=0&&item.list<repo.labels.length){
             String label=rating?item.score+" / "+item.scale:repo.labels[item.list];
-            TextView badge=ui.text(label,rating?18:11,TEXT);
-            badge.setTypeface(Typeface.create(ui.font(),Typeface.BOLD));
+            TextView badge=ui.text(label,rating?20:11,TEXT);
+            badge.setTypeface(ui.strong());
             badge.setPadding(ui.dp(7),ui.dp(3),ui.dp(7),ui.dp(3));
-            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffeee3d7:0xff36312d,11,border()));
+            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffeee3d7:0xff36312d,99,0));
             FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
             pos.rightMargin=ui.dp(repo.coverRight?37:11);pos.bottomMargin=ui.dp(planned?28:9);
             surface.addView(badge,pos);
         }
-        TextView menu=ui.text("···",24,TEXT);
-        menu.setGravity(Gravity.CENTER);menu.setBackground(ui.press(Color.TRANSPARENT,13,0));
+        FrameLayout menu=new FrameLayout(this);
+        menu.addView(new Symbol("more",ui.ink(MUTED)),
+            new FrameLayout.LayoutParams(ui.dp(20),ui.dp(20),Gravity.CENTER));
+        menu.setBackground(ui.press(Color.TRANSPARENT,99,0));
         menu.setContentDescription("Действия: "+item.name());
-        FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(ui.dp(39),ui.dp(42),Gravity.TOP|Gravity.RIGHT);
+        FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(ui.dp(44),ui.dp(44),Gravity.TOP|Gravity.RIGHT);
         mp.rightMargin=ui.dp(2);mp.topMargin=ui.dp(1);surface.addView(menu,mp);
         ui.on(menu,()->cardMenu(menu,item));
         return surface;
     }
     private View addCard(LinearLayout parent,NativeLibrary.Entry item,boolean inList){
-        int height=item.list==1?154:134;
-        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(9);
+        int height=item.list==1?158:138;
+        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(11);
         FrameLayout tile=card(item,inList);parent.addView(tile,p);
         return tile;
     }
@@ -661,7 +689,7 @@ public final class MainActivity extends Activity {
         if(!found)addMessage(body,"В коллекции пока нет тайтлов");
     }
     private void editCollection(String old){
-        EditText text=new EditText(this);text.setSingleLine(true);text.setTextColor(TEXT);text.setText(old);text.setSelection(old.length());
+        EditText text=new EditText(this);text.setSingleLine(true);text.setTextColor(ui.ink(TEXT));text.setTypeface(ui.font());text.setText(old);text.setSelection(old.length());
         new AlertDialog.Builder(this).setTitle(old.isEmpty()?"Новая коллекция":"Переименовать коллекцию").setView(text)
             .setPositiveButton("Сохранить",(d,w)->{
                 String n=text.getText().toString().trim();if(n.isEmpty()||n.length()>44){message("Название должно содержать от 1 до 44 символов");return;}
@@ -693,10 +721,22 @@ public final class MainActivity extends Activity {
         return String.join(", ",line);
     }
     ImageView poster(NativeLibrary.Entry entry,int widthDp,int heightDp){
-        ImageView v=new ImageView(this);
-        v.setAdjustViewBounds(false);v.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        return poster(entry,widthDp,heightDp,18,false);
+    }
+    private ImageView poster(NativeLibrary.Entry entry,int widthDp,int heightDp,int radius,boolean crop){
+        ImageView v=new ImageView(this){
+            private final Path mask=new Path();
+            @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+                super.onSizeChanged(w,h,oldW,oldH);
+                mask.reset();float r=ui.dp(radius);mask.addRoundRect(0,0,w,h,r,r,Path.Direction.CW);
+            }
+            @Override protected void onDraw(Canvas canvas){
+                int save=canvas.save();canvas.clipPath(mask);super.onDraw(canvas);canvas.restoreToCount(save);
+            }
+        };
+        v.setAdjustViewBounds(false);v.setScaleType(crop?ImageView.ScaleType.CENTER_CROP:ImageView.ScaleType.FIT_CENTER);
         v.setLayoutParams(ui.size(widthDp,heightDp));
-        v.setBackground(ui.shape(light()?0xffe7ded2:0xff322e2b,12,light()?0xffdfd5c9:0xff48413b));v.setClipToOutline(true);
+        v.setBackground(ui.shape(light()?0xffe7ded2:0xff322e2b,radius,0));
         if(entry.poster==null||entry.poster.isEmpty())return v;
         String key=entry.poster;
         Bitmap cached=bitmaps.get(key);
@@ -722,8 +762,9 @@ public final class MainActivity extends Activity {
     private LinearLayout makeNav(){
         LinearLayout outer=ui.column();outer.setPadding(ui.dp(12),ui.dp(2),ui.dp(12),ui.dp(8));
         outer.setBackgroundColor(bg());
-        nav=ui.row();nav.setPadding(ui.dp(4),ui.dp(4),ui.dp(4),ui.dp(4));
-        nav.setBackground(ui.gradient(light()?0xfff4eee6:0xff38332e,light()?0xffece4dc:0xff282522,26,border()));
+        nav=ui.row();
+        nav.setPadding(ui.dp(3),ui.dp(5),ui.dp(3),ui.dp(2));
+        nav.setBackground(ui.shape(light()?0xfff4eee6:0xff282522,30,0));
         String active=page;
         if(!rootPage(active)){
             active="detail".equals(page)? history.stream().map(r->r.page).filter(this::rootPage).findFirst().orElse("lists"):
@@ -733,11 +774,16 @@ public final class MainActivity extends Activity {
             final String next=ROOT_PAGES[j];
             boolean currentTab=next.equals(active);
             LinearLayout tile=ui.column();tile.setGravity(Gravity.CENTER);
-            tile.setBackground(ui.press(currentTab?(light()?0xffe6d9cd:0xff4b433d):Color.TRANSPARENT,21,currentTab?border():0));
+            tile.setBackground(ui.press(Color.TRANSPARENT,25,0));
             tile.setSelected(currentTab);tile.setContentDescription(ROOT_NAMES[j]);
-            tile.addView(new Symbol(next,ui.ink(currentTab?TEXT:MUTED)),ui.size(17,17));
+            FrameLayout icon=new FrameLayout(this);
+            if(currentTab)icon.setBackground(ui.shape(light()?0xffe6d9cd:0xff4b433d,99,0));
+            icon.addView(new Symbol(next,ui.ink(currentTab?TEXT:MUTED)),
+                new FrameLayout.LayoutParams(ui.dp(17),ui.dp(17),Gravity.CENTER));
+            tile.addView(icon,ui.size(48,26));
             ui.gap(tile,3);
             TextView label=ui.text(ROOT_NAMES[j],11,currentTab?TEXT:MUTED);label.setGravity(Gravity.CENTER);
+            if(currentTab)label.setTypeface(ui.strong());
             tile.addView(label,ui.size(-1,-2));ui.on(tile,()->go(next));
             nav.addView(tile,new LinearLayout.LayoutParams(0,ui.dp(48),1));
         }
@@ -753,6 +799,12 @@ public final class MainActivity extends Activity {
             paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeJoin(Paint.Join.ROUND);
             p.reset();
             switch (mode) {
+                case "search":
+                    c.drawCircle(8.5f,8.5f,4.7f,paint);c.drawLine(12,12,16,16,paint);break;
+                case "more":
+                    paint.setStyle(Paint.Style.FILL);
+                    for(int j=0;j<3;j++)c.drawCircle(4.5f+j*5.5f,10f,1.35f,paint);
+                    break;
                 case "home":
                     p.moveTo(2,9);p.lineTo(10,3);p.lineTo(18,9);p.lineTo(18,17);p.lineTo(2,17);p.close();
                     p.moveTo(8,17);p.lineTo(8,12);p.lineTo(12,12);p.lineTo(12,17);c.drawPath(p,paint);break;

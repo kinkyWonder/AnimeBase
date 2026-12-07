@@ -34,13 +34,32 @@ jobs:
           java-version: '17'
 
       - name: Install Android SDK packages
-        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          mkdir -p "$sdk"
+          manager="$(command -v sdkmanager || true)"
+          if [[ -z "$manager" && -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [[ -z "$manager" ]]; then
+            unpack="$RUNNER_TEMP/animebase-sdk-tools"
+            mkdir -p "$unpack" "$sdk/cmdline-tools"
+            curl --fail --location --retry 3 'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip' -o "$unpack/cli.zip"
+            (cd "$unpack" && echo '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  cli.zip' | sha256sum --check)
+            unzip -q "$unpack/cli.zip" -d "$unpack"
+            mv "$unpack/cmdline-tools" "$sdk/cmdline-tools/animebase-12.0"
+            manager="$sdk/cmdline-tools/animebase-12.0/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses > /dev/null)
+          "$manager" --sdk_root="$sdk" --install 'platforms;android-35' 'build-tools;35.0.0'
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
 
       - name: Verify the Gradle wrapper JAR
         run: echo '2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
 
       - name: Build and test
-        run: bash ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        run: bash ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
       - name: Verify the APK and write checksum
         shell: bash

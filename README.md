@@ -8,11 +8,11 @@
 
 | Главная | Списки |
 | --- | --- |
-| <img src="docs/images/home.png" width="270" alt="Главная: поиск, фильтры, онгоинги"> | <img src="docs/images/lists.png" width="270" alt="Списки: просмотренные тайтлы"> |
+| <img src="docs/images/native-home.png" width="270" alt="Главная: поиск, фильтры, онгоинги"> | <img src="docs/images/native-lists.png" width="270" alt="Списки: просмотренные тайтлы"> |
 
-[Страница тайтла](docs/images/detail.png) · [Быстрая оценка](docs/images/quick.png) · [Интерактивный HTML](docs/prototype/index.html) · [Спецификация](PRODUCT.md)
+[Страница тайтла в макете](docs/images/detail.png) · [Быстрая оценка в макете](docs/images/quick.png) · [Интерактивный HTML](docs/prototype/index.html) · [Спецификация](PRODUCT.md)
 
-Здесь показан исходный прототип на вымышленных данных. HTML — только макет; он не входит в Android-приложение.
+«Главная» и «Списки» сняты в Android-эмуляторе с тестовой библиотекой. На главной показан офлайн-режим. HTML — отдельный макет, он не входит в APK.
 
 ## Скачать и собрать
 

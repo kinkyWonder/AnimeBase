@@ -23,8 +23,9 @@ public final class NativeLibrary {
     public static final String[] DEFAULT_LABELS={"Просмотрено","В планах","Отложено","Брошено"};
     public static final int PAGE_SIZE=Provider.LIMIT;
     public String[] labels=DEFAULT_LABELS.clone();
-    public volatile String host=DEFAULT_HOST,theme="dark",size="normal",adultMode="all";
-    public volatile int scale=10;
+    public volatile String host=DEFAULT_HOST,theme="dark",size="normal";
+    public volatile int scale=10,minYear=0;
+    public volatile int[] priorities=RatingMath.defaults();
     public volatile boolean review=true,adultEnabled=false,coverRight=false,hideOna=true;
     public volatile int lastRawCount=0;
     private final ThreadLocal<Integer> pageRawCount=new ThreadLocal<>();
@@ -38,7 +39,7 @@ public final class NativeLibrary {
     private final Map<String,Entry> data=new LinkedHashMap<>();
     private Map<String,String> genreCache;
     private String genreHost;
-    private volatile String unsupportedOnaExclusionHost;
+    private volatile String unsupportedCatalogFiltersHost;
 
     public NativeLibrary(Context context){
         preferences=context.getSharedPreferences("native-library-1",Context.MODE_PRIVATE);
@@ -47,13 +48,16 @@ public final class NativeLibrary {
             JSONObject s=new JSONObject(preferences.getString("settings","{}"));
             host=Provider.providerHost(str(s,"host"));
             String t=str(s,"theme"), z=str(s,"size");
-            theme="light".equals(t)?"light":"dark";
+            theme=("light".equals(t)||"amoled".equals(t))?t:"dark";
             size=("small".equals(z)||"large".equals(z))?z:"normal";
             scale=s.optInt("scale",10)==5?5:10;
             review=s.optBoolean("review",true);
+            int[] order=intArray(s.optJSONArray("priorities"));
+            if(RatingMath.validOrder(order))priorities=order;
             adultEnabled=s.optBoolean("adultEnabled");
             coverRight=s.optBoolean("coverRight");
             hideOna=s.optBoolean("hideOna",true);
+            minYear=CatalogFilters.year(str(s,"minYear"));
             JSONArray ll=s.optJSONArray("labels");
             if(ll!=null)for(int i=0;i<4;i++){String v=ll.optString(i,"").trim(); if(!v.isEmpty()) labels[i]=v;}
             collectionNames.addAll(strings(s.optJSONArray("collections")));
@@ -70,13 +74,23 @@ public final class NativeLibrary {
     public static final class Entry {
         public String key="",id="",title="",original="",poster="",year="",kind="",status="",description="",ratingCode="";
         public String liked,disliked,watched="",alias="";
-        public int episodes,duration,score=-1,scale=10,list=-1;
+        public int episodes,duration,score=-1,scale=10,list=-1,aspectScale=10;
+        public int[] aspects=RatingMath.empty();
         public boolean hidden,adult;
         public long addedAt;
         public List<String> genres=new ArrayList<>(),personal=new ArrayList<>(),collections=new ArrayList<>();
         public List<Entry> related=new ArrayList<>();
         public String name(){return alias==null||alias.trim().isEmpty()?title:alias;}
     }
+
+    double overall(Entry entry){
+        double detailed=RatingMath.weighted(entry.aspects,entry.aspectScale,priorities);
+        return detailed<0?entry.score:detailed;
+    }
+    int ratingScale(Entry entry){
+        return RatingMath.complete(entry.aspects,entry.aspectScale)?entry.aspectScale:entry.scale;
+    }
+    String ratingLabel(Entry e){return RatingMath.label(overall(e),ratingScale(e));}
 
     public synchronized List<Entry> entries(){
         List<Entry> out=new ArrayList<>();
@@ -89,14 +103,13 @@ public final class NativeLibrary {
         return e==null?null:copy(e);
     }
     public synchronized boolean isHidden(String key){Entry e=find(key);return e!=null&&e.hidden;}
-    /** Presentation filter only; saved ONA remain available to exports and can be shown again. */
+    /** Presentation filter only; saved titles remain available to exports and can be shown again. */
     public synchronized boolean isVisible(Entry e){
-        if(e==null||e.hidden||(!adultEnabled&&e.adult)||(hideOna&&isOna(e.kind)))return false;
+        if(e==null||e.hidden||(!adultEnabled&&e.adult)||!CatalogFilters.accepts(e.kind,e.year,hideOna,minYear))return false;
         Entry saved=data.get(e.key);
         return saved==null||!saved.hidden;
     }
     public boolean visible(Entry e){return isVisible(e);}
-    private static boolean isOna(String kind){return "ona".equalsIgnoreCase(kind);}
 
     public synchronized void setHidden(Entry e,boolean hidden){e.hidden=hidden;save(e);}
     public synchronized void save(Entry e){
@@ -117,7 +130,7 @@ public final class NativeLibrary {
         put(s,"host",Provider.providerHost(host));put(s,"theme",theme);put(s,"size",size);
         put(s,"scale",scale==5?5:10);put(s,"review",review);put(s,"adultEnabled",adultEnabled);
         put(s,"coverRight",coverRight);put(s,"hideOna",hideOna);put(s,"labels",new JSONArray(java.util.Arrays.asList(labels)));
-        put(s,"collections",new JSONArray(collectionNames));
+        put(s,"collections",new JSONArray(collectionNames));put(s,"minYear",minYear);put(s,"priorities",jsonInts(priorities));
         preferences.edit().putString("settings",s.toString()).apply();
     }
 
@@ -145,40 +158,91 @@ public final class NativeLibrary {
         persist();saveSettings();
     }
 
-    public List<Entry> search(String status,String query,String year,String kind,String genre,int page)throws IOException{
-        if(page>250){setPageRawCount(0);return new ArrayList<>();}
+    public List<Entry> search(String status,String query,String year,String kind,String genre,int page,boolean adultOnly)throws IOException{
+        if(page>250||(adultOnly&&!adultEnabled)||CatalogFilters.older(year,minYear)){
+            setPageRawCount(0);return new ArrayList<>();
+        }
         final String requestHost=host;
         final boolean exclusion=hideOna;
-        final String requestedKind=exclusion&&isOna(kind)?null:kind;
-        String mode=adultEnabled?adultMode:"normal";
-        boolean pushExclusion=exclusion&&empty(requestedKind)&&!requestHost.equals(unsupportedOnaExclusionHost);
+        final String requestedKind=exclusion&&"ona".equalsIgnoreCase(kind)?null:kind;
+        final int floor=minYear;
+        boolean enhanced=(exclusion&&empty(requestedKind))||(floor>0&&empty(year));
+        boolean pushFilters=enhanced&&!requestHost.equals(unsupportedCatalogFiltersHost);
         JSONArray a;
         try{
-            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,mode,pushExclusion));
+            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,adultOnly,pushFilters&&exclusion,
+                pushFilters?floor:0));
         }catch(Provider.InvalidQuery invalid){
-            if(!pushExclusion)throw invalid;
-            // Do not retry transport/rate-limit failures. Older servers may reject the negative filter.
-            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,mode,false));
-            unsupportedOnaExclusionHost=requestHost;
+            if(!pushFilters)throw invalid;
+            a=remoteList(catalogUri(requestHost,status,query,year,requestedKind,genre,page,adultOnly,false,0));
+            unsupportedCatalogFiltersHost=requestHost;
         }
         List<Entry> out=new ArrayList<>();
         for(int i=0;i<a.length();i++){
             JSONObject o=a.optJSONObject(i);
             if(o==null)continue;
             Entry e=merge(person(o));
-            if(!e.id.isEmpty()&&isVisible(e)&&(!"normal".equals(mode)||!e.adult)&&(!"rx".equals(mode)||e.adult))out.add(e);
+            if(!e.id.isEmpty()&&isVisible(e)&&e.adult==adultOnly)out.add(e);
         }
         setPageRawCount(a.length());
         return out;
     }
-    private static Uri catalogUri(String host,String status,String query,String year,String kind,String genre,int page,String mode,boolean excludeOna){
+    private static Uri catalogUri(String host,String status,String query,String year,String kind,String genre,int page,
+            boolean adultOnly,boolean excludeOna,int minYear){
         Uri.Builder u=new Uri.Builder().scheme("https").authority("catalog.local").path("/catalog").appendQueryParameter("host",host);
         add(u,"status",status);add(u,"q",query);add(u,"year",year);add(u,"kind",kind);add(u,"genre",genre);
         u.appendQueryParameter("page",Integer.toString(Math.max(1,page)));
-        if("rx".equals(mode))u.appendQueryParameter("adult","rx");
+        if(adultOnly)u.appendQueryParameter("adult","rx");
         if(excludeOna)u.appendQueryParameter("exclude_ona","1");
+        if(minYear>0)u.appendQueryParameter("min_year",Integer.toString(minYear));
         return u.build();
     }
+    List<List<TitleMatch.Candidate<Entry>>> bookmarkCandidates(String host,List<String> queries,
+            boolean allowAdult)throws IOException {
+        try {
+            JSONObject envelope=new JSONObject(new String(provider.bookmarkSearch(host,queries,allowAdult),StandardCharsets.UTF_8));
+            JSONObject payload=envelope.optJSONObject("data");
+            if(payload==null)throw new IOException("Шикимори не вернул результаты поиска");
+            List<List<TitleMatch.Candidate<Entry>>> groups=new ArrayList<>();
+            for(int i=0;i<queries.size();i++){
+                JSONArray rows=payload.optJSONArray("q"+i);
+                if(rows==null)throw new IOException("Шикимори не вернул часть результатов поиска");
+                List<TitleMatch.Candidate<Entry>> candidates=new ArrayList<>();
+                for(int j=0;j<rows.length();j++){
+                    JSONObject node=rows.optJSONObject(j);
+                    if(node==null)continue;
+                    Entry entry=person(node);
+                    if(entry.id.isEmpty()||(entry.adult&&!allowAdult))continue;
+                    List<String> names=strings(node.optJSONArray("synonyms"));
+                    names.add(str(node,"japanese"));names.add(str(node,"english"));names.add(str(node,"russian"));
+                    candidates.add(new TitleMatch.Candidate<>(entry.id,str(node,"name"),names,entry));
+                }
+                groups.add(candidates);
+            }
+            return groups;
+        }catch(JSONException bad){throw new IOException("Некорректный ответ Шикимори",bad);}
+    }
+
+    synchronized int[] importBookmarks(List<BookmarkImport.Row> rows){
+        int added=0,existing=0,skipped=0;
+        for(BookmarkImport.Row row:rows){
+            Entry e=row.chosen;
+            if(e==null||e.id.isEmpty()||row.bookmark.list<0){skipped++;continue;}
+            if(e.adult&&!adultEnabled){skipped++;continue;}
+            Entry saved=data.get(e.key);
+            if(saved!=null&&(saved.list>=0||saved.hidden)){existing++;continue;}
+            Entry pending=merge(e);
+            pending.list=row.bookmark.list;
+            if(pending.addedAt==0)pending.addedAt=System.currentTimeMillis();
+            if(row.bookmark.favorite&&!pending.collections.contains(AnixartCsv.FAVORITES))
+                pending.collections.add(AnixartCsv.FAVORITES);
+            if(row.bookmark.watching&&!pending.collections.contains("Смотрю"))pending.collections.add("Смотрю");
+            data.put(pending.key,copy(pending));added++;
+        }
+        if(added>0)persist();
+        return new int[]{added,existing,skipped};
+    }
+
     public Entry details(Entry prior)throws IOException{
         JSONArray a=remoteList(request("/details").appendQueryParameter("id",prior.id).build());
         if(a.length()==0||a.optJSONObject(0)==null)return visibleDetails(prior);
@@ -229,7 +293,7 @@ public final class NativeLibrary {
         }catch(JSONException ex){throw new IOException("Некорректный ответ каталога",ex);}
     }
     public Bitmap poster(Entry e){
-        if(e==null||e.poster==null||e.poster.isEmpty()||(e.adult&&!adultEnabled)||(hideOna&&isOna(e.kind)))return null;
+        if(e==null||e.poster==null||e.poster.isEmpty()||(e.adult&&!adultEnabled)||!CatalogFilters.accepts(e.kind,e.year,hideOna,minYear))return null;
         try{
             Provider.Picture p=provider.picture(e.poster);if(p==null)return null;
             BitmapFactory.Options opts=new BitmapFactory.Options();
@@ -244,39 +308,25 @@ public final class NativeLibrary {
     public static final class ExportOptions {
         public boolean csv,original,rating,comments,date,collections,includeAdult;
         public boolean[] lists={true,true,true,true};
+        public boolean[] axes=new boolean[RatingMath.COUNT];
+    }
+    boolean exportEligible(Entry e,ExportOptions o){
+        return AniBaseExport.eligible(e.list,e.hidden,e.adult,adultEnabled,o.includeAdult,o.lists);
     }
     public String export(ExportOptions o){
-        StringBuilder out=new StringBuilder(); List<String> columns=new ArrayList<>();
-        columns.add("title");columns.add("list");
-        if(o.rating){columns.add("rating");columns.add("rating_max");}
-        if(o.comments){columns.add("liked");columns.add("disliked");}
-        if(o.date)columns.add("watched_on");if(o.collections)columns.add("collections");
-        int count=0;if(o.csv)out.append(String.join(",",columns)).append("\r\n");
+        List<AniBaseExport.Row> rows=new ArrayList<>();
+        int[] order=priorities;
         for(Entry e:entries()){
-            if(e.hidden||e.list<0||e.list>=4||!o.lists[e.list]||(e.adult&&(!adultEnabled||!o.includeAdult)))continue;
-            count++;
-            String title=o.original?first(e.original,e.title):e.title;
-            String date=o.date&&e.list==0&&!empty(e.watched)?e.watched:null;
-            if(o.csv){
-                List<String> cells=new ArrayList<>();cells.add(title);cells.add(labels[e.list]);
-                if(o.rating){cells.add(e.score<1?null:Integer.toString(e.score));cells.add(e.score<1?null:Integer.toString(e.scale));}
-                if(o.comments){cells.add(comment(e.liked));cells.add(comment(e.disliked));}
-                if(o.date)cells.add(date);if(o.collections)cells.add(new JSONArray(e.collections).toString());
-                for(int j=0;j<cells.size();j++){if(j>0)out.append(',');out.append(csv(cells.get(j)));}
-                out.append("\r\n");
-            }else{
-                JSONObject row=new JSONObject();put(row,"title",title);put(row,"list",labels[e.list]);
-                if(o.rating){
-                    if(e.score<1)put(row,"rating",JSONObject.NULL);
-                    else{JSONObject score=new JSONObject();put(score,"value",e.score);put(score,"max",e.scale);put(row,"rating",score);}
-                }
-                if(o.comments){put(row,"liked",orNull(comment(e.liked)));put(row,"disliked",orNull(comment(e.disliked)));}
-                if(o.date)put(row,"watched_on",orNull(date));
-                if(o.collections)put(row,"collections",new JSONArray(e.collections));
-                out.append(row).append('\n');
-            }
+            if(!exportEligible(e,o))continue;
+            String title=o.original?first(e.original,e.title):first(e.title,e.original);
+            double value=RatingMath.weighted(e.aspects,e.aspectScale,order);
+            if(value<0)value=e.score;
+            java.math.BigDecimal rating=value<0?null:java.math.BigDecimal.valueOf(value)
+                .setScale(2,java.math.RoundingMode.HALF_UP);
+            rows.add(new AniBaseExport.Row(title,labels[e.list],rating,ratingScale(e),e.aspects,
+                e.liked,e.disliked,e.list==0?e.watched:null,e.collections));
         }
-        return count==0?"":out.toString();
+        return AniBaseExport.write(rows,o.csv,o.rating,o.axes,o.comments,o.date,o.collections);
     }
 
     private Uri.Builder request(String path){return new Uri.Builder().scheme("https").authority("catalog.local").path(path).appendQueryParameter("host",host);}
@@ -320,6 +370,7 @@ public final class NativeLibrary {
     private static void copyPersonal(Entry a,Entry b){
         b.alias=a.alias;b.liked=a.liked;b.disliked=a.disliked;b.watched=a.watched;
         b.list=a.list;b.score=a.score;b.scale=a.scale;b.hidden=a.hidden;b.addedAt=a.addedAt;
+        b.aspects=a.aspects.clone();b.aspectScale=a.aspectScale;
         b.personal=new ArrayList<>(a.personal);b.collections=new ArrayList<>(a.collections);
     }
     private static Entry copy(Entry e){return copy(e,true);}
@@ -338,6 +389,7 @@ public final class NativeLibrary {
         put(o,"description",e.description);put(o,"ratingCode",e.ratingCode);put(o,"adult",e.adult);
         put(o,"genres",new JSONArray(e.genres));put(o,"personal",new JSONArray(e.personal));put(o,"collections",new JSONArray(e.collections));
         put(o,"episodes",e.episodes);put(o,"duration",e.duration);put(o,"score",e.score);put(o,"scale",e.scale);
+        put(o,"aspectScale",e.aspectScale);put(o,"aspects",jsonInts(e.aspects));
         put(o,"list",e.list);put(o,"addedAt",e.addedAt);put(o,"hidden",e.hidden);put(o,"liked",orNull(e.liked));put(o,"disliked",orNull(e.disliked));
         put(o,"watched",e.watched);put(o,"alias",e.alias);
         if(related){JSONArray a=new JSONArray();for(Entry t:e.related)a.put(entryJson(t,false));put(o,"related",a);}
@@ -348,12 +400,24 @@ public final class NativeLibrary {
         e.key=str(o,"key");e.id=str(o,"id");e.title=str(o,"title");e.original=str(o,"original");
         e.poster=str(o,"poster");e.year=str(o,"year");e.kind=str(o,"kind");e.status=str(o,"status");e.description=str(o,"description");e.ratingCode=str(o,"ratingCode");
         e.adult=o.optBoolean("adult");e.episodes=o.optInt("episodes");e.duration=o.optInt("duration");e.score=o.optInt("score",-1);
+        e.aspectScale=o.optInt("aspectScale",10)==5?5:10;
+        int[] values=intArray(o.optJSONArray("aspects"));
+        if(RatingMath.complete(values,e.aspectScale))e.aspects=values;
         e.scale=o.optInt("scale",10);e.list=o.optInt("list",-1);e.addedAt=o.optLong("addedAt");
         e.hidden=o.optBoolean("hidden");e.liked=o.isNull("liked")?null:str(o,"liked");e.disliked=o.isNull("disliked")?null:str(o,"disliked");
         e.watched=str(o,"watched");e.alias=str(o,"alias");
         e.genres=strings(o.optJSONArray("genres"));e.personal=strings(o.optJSONArray("personal"));e.collections=strings(o.optJSONArray("collections"));
         JSONArray related=o.optJSONArray("related");if(related!=null)for(int j=0;j<related.length();j++){JSONObject v=related.optJSONObject(j);if(v!=null)e.related.add(readEntry(v));}
         return e;
+    }
+    private static JSONArray jsonInts(int[] values){
+        JSONArray out=new JSONArray();for(int n:values)out.put(n);return out;
+    }
+    private static int[] intArray(JSONArray value){
+        if(value==null||value.length()!=RatingMath.COUNT)return new int[0];
+        int[] out=new int[RatingMath.COUNT];
+        for(int i=0;i<out.length;i++)out[i]=value.optInt(i,-1);
+        return out;
     }
     private static List<String> strings(JSONArray a){List<String> r=new ArrayList<>();if(a!=null)for(int i=0;i<a.length();i++){String s=a.optString(i,"");if(!s.isEmpty())r.add(s);}return r;}
     private static String first(String... s){for(String v:s)if(!empty(v))return v;return "";}
@@ -362,10 +426,4 @@ public final class NativeLibrary {
     private static Object orNull(Object v){return v==null?JSONObject.NULL:v;}
     private static void put(JSONObject o,String k,Object v){try{o.put(k,v);}catch(JSONException bad){throw new IllegalArgumentException(bad);}}
     private static String cleanName(String name){if(name==null)return "";String n=name.trim();return n.length()>80?n.substring(0,80):n;}
-    private static String comment(String c){return c==null?null:empty(c)?"Воздержался от ответа":c;}
-    private static String csv(String s){
-        if(s==null)return "";
-        String t=s.trim();if((!t.isEmpty()&&"=+@-".indexOf(t.charAt(0))>=0)||s.startsWith("\t")||s.startsWith("\r")||s.startsWith("\n"))s="'"+s;
-        return "\""+s.replace("\"","\"\"")+"\"";
-    }
 }

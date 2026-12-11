@@ -23,7 +23,7 @@ final class NativeUi {
       LINE=0xff45403c,BLUE=0xffb7d1ff,PRESS=0x21ffffff;
     private static final PathInterpolator SOFT=new PathInterpolator(.2f,.75f,.2f,1f);
     final Context context;
-    boolean light;
+    boolean light,amoled;
     private long checkedMotionAt=-999;
     private boolean settingsAllowMotion=true;
     private final Typeface sans,strong,serif;
@@ -38,7 +38,11 @@ final class NativeUi {
         catch(RuntimeException e){return fallback;}
     }
     int dp(float x){return Math.round(x*context.getResources().getDisplayMetrics().density);}
-    int ink(int color){return !light?color:color==TEXT?0xff1d1b19:color==MUTED?0xff625d58:color;}
+    int palette(int lightColor,int darkColor,int amoledColor){return light?lightColor:amoled?amoledColor:darkColor;}
+    int ink(int color){
+        return color==TEXT?palette(0xff1d1b19,TEXT,0xfff1f5fb)
+            :color==MUTED?palette(0xff625d58,MUTED,0xffadb7c5):color;
+    }
     TextView text(String value,float size,int color){
         TextView t=new TextView(context);t.setText(value);t.setTextSize(TypedValue.COMPLEX_UNIT_SP,size);
         t.setTextColor(ink(color));t.setTypeface(sans);t.setIncludeFontPadding(false);return t;
@@ -50,7 +54,7 @@ final class NativeUi {
     Typeface strong(){return strong;}
     TextView action(String label,Runnable action){
         TextView t=text(label,13,TEXT);t.setTypeface(strong);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(44));t.setPadding(dp(9),0,dp(9),0);
-        t.setBackground(press(light?0xffeee6dc:0xff302c29,99,0));on(t,action);return t;
+        t.setBackground(press(palette(0xffeee6dc,0xff302c29,Color.BLACK),99,amoled?0xff29313b:0));on(t,action);return t;
     }
     // Non-consuming touch listener: Android View owns performClick, keyboard and accessibility.
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -103,7 +107,7 @@ final class NativeUi {
     android.graphics.drawable.Drawable press(int color,float radiusDp,int stroke){
         if(!motion()){
             android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
-            states.addState(new int[]{android.R.attr.state_pressed},shape(light?0xffdfd7ce:0xff45403c,radiusDp,stroke));
+            states.addState(new int[]{android.R.attr.state_pressed},shape(palette(0xffdfd7ce,0xff45403c,0xff202a36),radiusDp,stroke));
             states.addState(new int[0],shape(color,radiusDp,stroke));
             return states;
         }

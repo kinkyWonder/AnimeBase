@@ -58,6 +58,9 @@ jobs:
       - name: Verify the Gradle wrapper JAR
         run: echo '2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
 
+      - name: Verify import, ratings and export
+        run: bash tests/check-core.sh
+
       - name: Build and test
         run: bash ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 
@@ -74,9 +77,9 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          cp "$APK" dist/animebase-preview.apk
+          cp "$APK" dist/anibase-preview.apk
           cd dist
-          sha256sum animebase-preview.apk > SHA256SUMS.txt
+          sha256sum anibase-preview.apk > SHA256SUMS.txt
 
       - name: Upload APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -138,7 +141,7 @@ jobs:
             echo "Release already exists; leaving its files unchanged."
             exit 0
           fi
-          gh release create "$tag" dist/animebase-preview.apk dist/SHA256SUMS.txt \
+          gh release create "$tag" dist/anibase-preview.apk dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" "${target[@]}" --prerelease \
-            --title "AnimeBase $tag" \
+            --title "AniBase $tag" \
             --notes "Android preview. The APK uses a test signature and is not a store release. Installing a preview with a different signature may require removing the old app; export your library first."

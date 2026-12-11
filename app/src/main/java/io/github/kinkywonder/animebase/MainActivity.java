@@ -37,6 +37,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -49,6 +52,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.Objects;
 
 import static io.github.kinkywonder.animebase.NativeUi.*;
@@ -57,7 +61,7 @@ public final class MainActivity extends Activity {
     private static final String[] TAB_NAMES={"Онгоинги","Анонсы","Поиск"};
     private static final String[] ROOT_NAMES={"Главная","Списки","Настройки"};
     private static final String[] ROOT_PAGES={"home","lists","settings"};
-    private static final int EXPORT_CODE=27, PAGE_SIZE=NativeLibrary.PAGE_SIZE;
+    private static final int IMPORT_CODE=28, EXPORT_CODE=27, PAGE_SIZE=NativeLibrary.PAGE_SIZE;
     private static final Map<String,String> KINDS=new LinkedHashMap<>();
     static {
         KINDS.put("tv","TV");KINDS.put("movie","Фильм");KINDS.put("ova","OVA");KINDS.put("ona","ONA");
@@ -88,6 +92,13 @@ public final class MainActivity extends Activity {
     private int enterDirection, nextReveal=-1;
     private ValueAnimator filterHeight;
     private byte[] pendingExport;
+    private Future<?> bookmarkTask;
+    private int importRound;
+    boolean importing;
+    int importChecked,importTotal;
+    String importNote="";
+    List<BookmarkImport.Row> bookmarkRows;
+    private TextView importProgress;
     private EditText searchBox;
     private LinearLayout results, homeTabs, filters, nav;
     private ScrollView scroll;
@@ -160,19 +171,26 @@ public final class MainActivity extends Activity {
     }
 
     private boolean light(){return "light".equals(repo.theme);}
-    private int bg(){return light()?0xfffffbf4:BG;}
-    private int border(){return light()?0xffded7cf:LINE;}
-    private void normalizeFormat(){if(repo.hideOna&&"ona".equals(kind))kind="";}
-    private int panel(){return light()?0xfff3ece4:0xff302c29;}
+    private int bg(){return ui.palette(0xfffffbf4,BG,Color.BLACK);}
+    private int border(){return ui.palette(0xffded7cf,LINE,0xff29313b);}
+    private void normalizeFormat(){
+        if(repo.hideOna&&"ona".equals(kind))kind="";
+        if(CatalogFilters.older(year,repo.minYear))year="";
+        if(!repo.adultEnabled){
+            if(catalogTab==3)catalogTab=0;
+        }
+    }
+    private boolean searchTab(){return catalogTab>=2;}
+    private int panel(){return ui.palette(0xfff3ece4,0xff302c29,Color.BLACK);}
     private void redraw(int y){
         cancelFilterHeight();
-        ui.light=light();
+        ui.light=light();ui.amoled="amoled".equals(repo.theme);
         final int direction=enterDirection;enterDirection=0;
         getWindow().setStatusBarColor(bg());
         getWindow().setNavigationBarColor(bg());
         getWindow().getDecorView().setSystemUiVisibility(light()?(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(android.os.Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0)):0);
         LinearLayout app=ui.column();
-        app.setBackground(ui.gradient(light()?0xfff8f2ea:0xff242220,bg(),0,0));
+        app.setBackground(ui.gradient(ui.palette(0xfff8f2ea,0xff242220,Color.BLACK),bg(),0,0));
         if("home".equals(page)){
             app.addView(makeHomeHeader(),ui.size(-1,-2));
         }else{
@@ -191,9 +209,12 @@ public final class MainActivity extends Activity {
             case "lists":renderLists();break;
             case "detail":NativeScreens.detail(this);break;
             case "settings":NativeScreens.settings(this);break;
+            case "appearance":case "rating-settings":case "library-settings":case "catalog-settings":
+                NativeScreens.settingsCategory(this,page);break;
             case "hidden":NativeScreens.hidden(this);break;
             case "quick":NativeScreens.quick(this);break;
             case "export":NativeScreens.export(this);break;
+            case "import":NativeScreens.bookmarkImport(this);break;
             case "collections":renderCollections();break;
             default:page="home";redraw(0);return;
         }
@@ -217,7 +238,7 @@ public final class MainActivity extends Activity {
         searchBox.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchBox.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
         searchBox.setPadding(ui.dp(43),0,ui.dp(15),0);
-        searchBox.setBackground(ui.gradient(light()?0xfff0e9df:0xff342f2b,light()?0xfffffaf2:0xff292623,99,0));
+        searchBox.setBackground(ui.gradient(ui.palette(0xfff0e9df,0xff342f2b,Color.BLACK),ui.palette(0xfffffaf2,0xff292623,Color.BLACK),99,ui.amoled?border():0));
         FrameLayout searchField=new FrameLayout(this);
         searchField.addView(searchBox,new FrameLayout.LayoutParams(-1,-1));
         FrameLayout.LayoutParams lens=new FrameLayout.LayoutParams(ui.dp(18),ui.dp(18),Gravity.CENTER_VERTICAL|Gravity.START);
@@ -225,7 +246,7 @@ public final class MainActivity extends Activity {
         searchField.addView(new Symbol("search",ui.ink(MUTED)),lens);
         searchRow.addView(searchField,new LinearLayout.LayoutParams(0,ui.dp(51),1));
         FrameLayout tile=new FrameLayout(this);
-        tile.setBackground(ui.gradient(light()?0xffefe8de:0xff474039,light()?0xfff6f0e9:0xff312c28,99,0));ui.ripple(tile,99);
+        tile.setBackground(ui.gradient(ui.palette(0xffefe8de,0xff474039,Color.BLACK),ui.palette(0xfff6f0e9,0xff312c28,Color.BLACK),99,ui.amoled?border():0));ui.ripple(tile,99);
         tile.setContentDescription("Показать или скрыть фильтры");
         FrameLayout.LayoutParams graphic=new FrameLayout.LayoutParams(ui.dp(29),ui.dp(28),Gravity.CENTER);
         tile.addView(new Symbol("layers",TEXT),graphic);
@@ -239,7 +260,7 @@ public final class MainActivity extends Activity {
         searchBox.addTextChangedListener(new TextWatcher(){
             @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             @Override public void onTextChanged(CharSequence s,int start,int before,int count){
-                if(updatingSearch)return;query=s.toString();int next=query.trim().isEmpty()?lastBrowse:2;
+                if(updatingSearch)return;query=s.toString();int next=catalogTab==3?3:query.trim().isEmpty()?lastBrowse:2;
                 if(next!=catalogTab){catalogTab=next;paintHomeNav();}
                 loadCatalog(false,false);
             }
@@ -252,9 +273,9 @@ public final class MainActivity extends Activity {
     private void paintHomeNav(){
         if(homeTabs==null)return;
         normalizeFormat();
-        drawTabs(homeTabs,TAB_NAMES,catalogTab,index->{
+        drawTabs(homeTabs,repo.adultEnabled?new String[]{"Онгоинги","Анонсы","Поиск","18+"}:TAB_NAMES,catalogTab,index->{
             if(index!=2){
-                lastBrowse=index;query="";updatingSearch=true;searchBox.setText("");updatingSearch=false;
+                if(index<2)lastBrowse=index;query="";updatingSearch=true;searchBox.setText("");updatingSearch=false;
                 searchBox.clearFocus();closeKeyboard();
             }
             catalogTab=index;
@@ -311,7 +332,7 @@ public final class MainActivity extends Activity {
         filters.removeAllViews();
         filters.setVisibility(showFilters?View.VISIBLE:View.GONE);
         if(!showFilters)return;
-        if(catalogTab==2)addFilter("Статус",status,ListChoice.status(),v->{status=v;catalogChanged();});
+        if(searchTab())addFilter("Статус",status,ListChoice.status(),v->{status=v;catalogChanged();});
         Map<String,String> g=new LinkedHashMap<>();
         if(knownGenres.isEmpty()){g.put("4","Комедия");g.put("8","Драма");g.put("10","Фэнтези");g.put("24","Фантастика");}
         else g.putAll(knownGenres);
@@ -321,15 +342,8 @@ public final class MainActivity extends Activity {
         addFilter("Формат",kind,formats,v->{kind=v;catalogChanged();});
         Map<String,String> years=new LinkedHashMap<>();
         int first=java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)+4;
-        for(int i=first;i>=1907;i--)years.put(String.valueOf(i),String.valueOf(i));
+        for(int i=first;i>=Math.max(1907,repo.minYear);i--)years.put(String.valueOf(i),String.valueOf(i));
         addFilter("Год",year,years,v->{year=v;catalogChanged();});
-        if(repo.adultEnabled){
-            Map<String,String> modes=new LinkedHashMap<>();
-            modes.put("normal","Обычные");modes.put("rx","Только 18+");
-            addFilter("Тип",("all".equals(repo.adultMode)?"":repo.adultMode),modes,v->{
-                repo.adultMode=v.isEmpty()?"all":v;repo.saveSettings();catalogChanged();
-            });
-        }
     }
     private void catalogChanged(){paintFilters();loadCatalog(false,false);}
     private void addFilter(String caption,String value,Map<String,String> options,Value picked){
@@ -397,9 +411,10 @@ public final class MainActivity extends Activity {
         if(!"home".equals(page)||results==null)return;
         normalizeFormat();
         String s=catalogTab==0?"ongoing":catalogTab==1?"anons":status;
-        String q=catalogTab==2?query.trim():"";
+        String q=searchTab()?query.trim():"";
+        boolean adultOnly=catalogTab==3;
         String y=year,k=kind,g=genre;
-        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.adultMode+"\n"+repo.hideOna+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
+        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.minYear+"\n"+repo.hideOna+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
         if(!append&&!force&&key.equals(catalogKey)){paintCatalog();return;}
         if(append&&(!catalogMore||catalogWorking))return;
         if(!append){
@@ -411,7 +426,7 @@ public final class MainActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         handler.postDelayed(()->work.execute(()->{
             List<NativeLibrary.Entry> found=null;int raw=0;
-            try {found=repo.search(s,q,y,k,g,requested);raw=repo.currentPageRawCount();}
+            try {found=repo.search(s,q,y,k,g,requested,adultOnly);raw=repo.currentPageRawCount();}
             catch(Exception ignored){}
             final List<NativeLibrary.Entry> values=found;final int rawCount=raw;
             runOnUiThread(()->{
@@ -429,15 +444,15 @@ public final class MainActivity extends Activity {
         }),append||q.isEmpty()?15:260);
     }
     private boolean matchesSaved(NativeLibrary.Entry i){
-        if(repo.adultEnabled&&("normal".equals(repo.adultMode)&&i.adult||"rx".equals(repo.adultMode)&&!i.adult))return false;
+        if(i.adult!=(catalogTab==3))return false;
         if(catalogTab==0&&!"ongoing".equals(i.status))return false;
         if(catalogTab==1&&!"anons".equals(i.status))return false;
-        if(catalogTab==2&&!status.isEmpty()&&!status.equals(i.status))return false;
+        if(searchTab()&&!status.isEmpty()&&!status.equals(i.status))return false;
         if(!year.isEmpty()&&!year.equals(i.year)||!kind.isEmpty()&&!kind.equals(i.kind))return false;
         String genreLabel=knownGenres.get(genre);
         if(genreLabel!=null&&!i.genres.contains(genreLabel))return false;
         String q=query.toLowerCase(Locale.ROOT);
-        return catalogTab!=2||q.isEmpty()||(i.name()+" "+i.title+" "+i.original).toLowerCase(Locale.ROOT).contains(q);
+        return !searchTab()||q.isEmpty()||(i.name()+" "+i.title+" "+i.original).toLowerCase(Locale.ROOT).contains(q);
     }
     private boolean visible(NativeLibrary.Entry entry){return repo.visible(entry);}
     private NativeLibrary.Entry freshest(NativeLibrary.Entry e){
@@ -446,7 +461,7 @@ public final class MainActivity extends Activity {
     private void paintCatalog(){
         if(results==null||!"home".equals(page))return;
         LinkedHashMap<String,NativeLibrary.Entry> display=new LinkedHashMap<>();
-        if(catalogOffline||catalogTab==2&&!query.trim().isEmpty())
+        if(catalogOffline||searchTab()&&!query.trim().isEmpty())
             for(NativeLibrary.Entry i:repo.entries())if(matchesSaved(i)&&visible(i))display.put(i.key,i);
         for(NativeLibrary.Entry raw:result){
             NativeLibrary.Entry i=freshest(raw);
@@ -481,7 +496,7 @@ public final class MainActivity extends Activity {
         int pending=0;
         for(NativeLibrary.Entry i:repo.entries()){
             if(!visible(i)||i.list!=listTab)continue;
-            if(listTab==0&&i.score<0)pending++;
+            if(listTab==0&&repo.overall(i)<0)pending++;
             if(matchList(i,listFilters[listTab]))list.add(i);
         }
         if(pending>0){
@@ -553,8 +568,9 @@ public final class MainActivity extends Activity {
             int compared=0;
             switch(sort){
                 case 0:case 1:
-                    if((a.score<0)!=(b.score<0))return a.score<0?1:-1;
-                    compared=Double.compare((double)b.score/Math.max(1,b.scale),(double)a.score/Math.max(1,a.scale));break;
+                    double sa=repo.overall(a),sb=repo.overall(b);
+                    if((sa<0)!=(sb<0))return sa<0?1:-1;
+                    compared=Double.compare(sb/repo.ratingScale(b),sa/repo.ratingScale(a));break;
                 case 2:case 3:compared=names.compare(a,b);break;
                 case 4:case 5:
                     if(a.year.isEmpty()!=b.year.isEmpty())return a.year.isEmpty()?1:-1;
@@ -581,7 +597,7 @@ public final class MainActivity extends Activity {
             }
         };
         boolean planned=item.list==1;
-        surface.setBackground(ui.gradient(light()?0xfffffbf4:0xff342f2b,light()?0xffefe8de:0xff2a2724,30,0));
+        surface.setBackground(ui.gradient(ui.palette(0xfffffbf4,0xff342f2b,Color.BLACK),ui.palette(0xffefe8de,0xff2a2724,Color.BLACK),30,ui.amoled?border():0));
         ui.ripple(surface,30);
         LinearLayout line=ui.row();
         line.setGravity(Gravity.TOP);
@@ -601,7 +617,7 @@ public final class MainActivity extends Activity {
         TextView title=ui.text(item.name(),titleSize,TEXT);title.setTypeface(ui.strong());title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
         content.addView(title,ui.size(-1,-2));
         LinearLayout.LayoutParams metaParams=ui.size(-1,-2);metaParams.topMargin=ui.dp(4);
-        String meta=format(item,!inList&&catalogTab==2);
+        String meta=format(item,!inList&&searchTab());
         TextView metadata=ui.text(meta,"large".equals(repo.size)?14:12,MUTED);
         metadata.setSingleLine(true);metadata.setEllipsize(TextUtils.TruncateAt.END);
         content.addView(metadata,metaParams);
@@ -620,13 +636,13 @@ public final class MainActivity extends Activity {
             FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,ui.dp(20),Gravity.BOTTOM);
             surface.addView(band,lp);
         }
-        boolean rating=inList&&item.score>=0;
+        boolean rating=inList&&repo.overall(item)>=0;
         if(rating||!inList&&!planned&&item.list>=0&&item.list<repo.labels.length){
-            String label=rating?item.score+" / "+item.scale:repo.labels[item.list];
+            String label=rating?repo.ratingLabel(item):repo.labels[item.list];
             TextView badge=ui.text(label,rating?20:11,TEXT);
             badge.setTypeface(ui.strong());
             badge.setPadding(ui.dp(7),ui.dp(3),ui.dp(7),ui.dp(3));
-            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(light()?0xffeee3d7:0xff36312d,99,0));
+            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(ui.palette(0xffeee3d7,0xff36312d,0xff172335),99,0));
             FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
             pos.rightMargin=ui.dp(repo.coverRight?37:11);pos.bottomMargin=ui.dp(planned?28:9);
             surface.addView(badge,pos);
@@ -736,7 +752,7 @@ public final class MainActivity extends Activity {
         };
         v.setAdjustViewBounds(false);v.setScaleType(crop?ImageView.ScaleType.CENTER_CROP:ImageView.ScaleType.FIT_CENTER);
         v.setLayoutParams(ui.size(widthDp,heightDp));
-        v.setBackground(ui.shape(light()?0xffe7ded2:0xff322e2b,radius,0));
+        v.setBackground(ui.shape(ui.palette(0xffe7ded2,0xff322e2b,0xff10161e),radius,0));
         if(entry.poster==null||entry.poster.isEmpty())return v;
         String key=entry.poster;
         Bitmap cached=bitmaps.get(key);
@@ -764,7 +780,7 @@ public final class MainActivity extends Activity {
         outer.setBackgroundColor(bg());
         nav=ui.row();
         nav.setPadding(ui.dp(3),ui.dp(5),ui.dp(3),ui.dp(2));
-        nav.setBackground(ui.shape(light()?0xfff4eee6:0xff282522,30,0));
+        nav.setBackground(ui.shape(ui.palette(0xfff4eee6,0xff282522,Color.BLACK),30,ui.amoled?border():0));
         String active=page;
         if(!rootPage(active)){
             active="detail".equals(page)? history.stream().map(r->r.page).filter(this::rootPage).findFirst().orElse("lists"):
@@ -777,7 +793,7 @@ public final class MainActivity extends Activity {
             tile.setBackground(ui.press(Color.TRANSPARENT,25,0));
             tile.setSelected(currentTab);tile.setContentDescription(ROOT_NAMES[j]);
             FrameLayout icon=new FrameLayout(this);
-            if(currentTab)icon.setBackground(ui.shape(light()?0xffe6d9cd:0xff4b433d,99,0));
+            if(currentTab)icon.setBackground(ui.shape(ui.palette(0xffe6d9cd,0xff4b433d,0xff172a43),99,0));
             icon.addView(new Symbol(next,ui.ink(currentTab?TEXT:MUTED)),
                 new FrameLayout.LayoutParams(ui.dp(17),ui.dp(17),Gravity.CENTER));
             tile.addView(icon,ui.size(48,26));
@@ -825,11 +841,89 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void chooseBookmarkFile(){
+        if(importing)return;
+        // Some file managers advertise CSV as octet-stream instead of text/csv.
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try{startActivityForResult(intent,IMPORT_CODE);}
+        catch(RuntimeException e){message("Не удалось открыть список файлов");}
+    }
+
+    private void runBookmarkImport(Uri document){
+        if(importing)return;
+        final BookmarkImport session=new BookmarkImport(repo);
+        int run=++importRound;
+        importing=true;bookmarkRows=null;importChecked=0;importTotal=0;importNote="";
+        if(!"import".equals(page))go("import");else refresh();
+        bookmarkTask=work.submit(()->{
+            try(InputStream in=getContentResolver().openInputStream(document)){
+                if(in==null)throw new IOException("Не удалось открыть CSV");
+                try(Reader reader=new InputStreamReader(in,StandardCharsets.UTF_8.newDecoder())){
+                    List<AnixartCsv.Bookmark> rows=AnixartCsv.read(reader);
+                    runOnUiThread(()->updateImport(run,0,rows.size()));
+                    List<BookmarkImport.Row> found=session.match(rows,(checked,total)->runOnUiThread(()->updateImport(run,checked,total)));
+                    runOnUiThread(()->{
+                        if(!isImportCurrent(run))return;
+                        importing=false;bookmarkRows=found;
+                        if("import".equals(page))refresh();
+                    });
+                }
+            }catch(InterruptedException cancelled){Thread.currentThread().interrupt();}
+            catch(IOException|RuntimeException invalid){
+                runOnUiThread(()->{
+                    if(!isImportCurrent(run))return;
+                    importing=false;importNote="Не удалось прочитать CSV. Выбери экспорт закладок Anixart в UTF-8.";
+                    if("import".equals(page))refresh();
+                });
+            }
+        });
+    }
+
+    private boolean isImportCurrent(int run){return run==importRound&&!isFinishing()&&!isDestroyed();}
+    void bindImportProgress(TextView text){importProgress=text;paintImportProgress();}
+    private void updateImport(int run,int checked,int total){
+        if(!isImportCurrent(run))return;
+        importChecked=checked;importTotal=total;
+        if("import".equals(page))paintImportProgress();
+    }
+    private void paintImportProgress(){
+        if(importProgress!=null)importProgress.setText(importTotal>0
+            ?"Сопоставляю закладки: "+importChecked+" / "+importTotal:"Читаю CSV…");
+    }
+    void cancelBookmarkImport(){
+        importRound++;
+        if(bookmarkTask!=null)bookmarkTask.cancel(true);
+        importing=false;importNote="Импорт отменён. Списки не изменились.";refresh();
+    }
+    void manualBookmarkSearch(String title,java.util.function.Consumer<List<NativeLibrary.Entry>> done){
+        int run=importRound;
+        BookmarkImport search=new BookmarkImport(repo);
+        work.execute(()->{
+            List<NativeLibrary.Entry> result=null;
+            try{result=search.search(title);}
+            catch(IOException|RuntimeException ignored){}
+            catch(InterruptedException cancelled){Thread.currentThread().interrupt();}
+            List<NativeLibrary.Entry> found=result;
+            runOnUiThread(()->{
+                if(!isImportCurrent(run)||!"import".equals(page))return;
+                done.accept(found);
+            });
+        });
+    }
+    void applyBookmarkImport(){
+        if(bookmarkRows==null||importing)return;
+        int[] counts=repo.importBookmarks(bookmarkRows);
+        bookmarkRows=null;importRound++;
+        importNote="Добавлено: "+counts[0]+". Уже в библиотеке: "+counts[1]+". Пропущено: "+counts[2]+".";
+        refresh();
+    }
+
     void saveExport(String body,String format){
         byte[] bytes=exportBytes(body,format);if(bytes==null||pendingExport!=null)return;
         pendingExport=bytes;
         Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType(mime(format));intent.putExtra(Intent.EXTRA_TITLE,"anime-library."+format);
+        intent.setType(mime(format));intent.putExtra(Intent.EXTRA_TITLE,"anibase-library."+format);
         try{startActivityForResult(intent,EXPORT_CODE);}
         catch(RuntimeException e){pendingExport=null;message("Не удалось открыть сохранение файла");}
     }
@@ -857,6 +951,10 @@ public final class MainActivity extends Activity {
     private static String mime(String format){return "csv".equals(format)?"text/csv":"application/x-ndjson";}
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==IMPORT_CODE){
+            if(resultCode==RESULT_OK&&data!=null&&data.getData()!=null)runBookmarkImport(data.getData());
+            return;
+        }
         if(requestCode!=EXPORT_CODE)return;
         byte[] bytes=pendingExport;pendingExport=null;
         if(resultCode!=RESULT_OK||data==null||data.getData()==null||bytes==null)return;
@@ -873,6 +971,6 @@ public final class MainActivity extends Activity {
         View focus=getCurrentFocus();if(focus!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focus.getWindowToken(),0);
     }
     @Override protected void onDestroy(){
-        handler.removeCallbacksAndMessages(null);cancelFilterHeight();requestRound++;work.shutdownNow();images.shutdownNow();bitmaps.evictAll();super.onDestroy();
+        handler.removeCallbacksAndMessages(null);cancelFilterHeight();requestRound++;importRound++;work.shutdownNow();images.shutdownNow();bitmaps.evictAll();super.onDestroy();
     }
 }

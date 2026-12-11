@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = 'AnimeBase'
+rootProject.name = 'AniBase'
 include ':app'

@@ -3,7 +3,7 @@
     <application
         android:allowBackup="false"
         android:icon="@drawable/animebase_icon"
-        android:label="AnimeBase"
+        android:label="AniBase"
         android:supportsRtl="true"
         android:theme="@style/Theme.Library"
         android:usesCleartextTraffic="false">

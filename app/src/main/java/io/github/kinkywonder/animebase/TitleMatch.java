@@ -2,6 +2,9 @@ package io.github.kinkywonder.animebase;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,6 +23,17 @@ final class TitleMatch {
             .replaceAll("['’ʼ]","").replaceAll("[^\\p{L}\\p{N}]+"," ").trim();
     }
 
+    static String lookupForm(String title){return normalize(title);}
+
+    static String lookupPrefix(String title){
+        if(title==null)return "";
+        String[] parts=title.trim().split("[:：]|\\s+[–—-]\\s+|\\s*[\\[(【（]",2);
+        if(parts.length<2)return "";
+        String prefix=lookupForm(parts[0]);
+        // A short franchise word alone is too broad; do not generate it.
+        return prefix.length()>=6?prefix:"";
+    }
+
     static final class Candidate<T> {
         final String id,primary;
         final List<String> names;
@@ -32,7 +46,10 @@ final class TitleMatch {
     static final class Match<T> {
         final T exact;
         final List<T> suggestions;
-        Match(T exact,List<T> suggestions){this.exact=exact;this.suggestions=suggestions;}
+        final boolean corroborated;
+        Match(T exact,List<T> suggestions,boolean corroborated){
+            this.exact=exact;this.suggestions=suggestions;this.corroborated=corroborated;
+        }
     }
 
     private static final class Ranked<T> {
@@ -45,7 +62,11 @@ final class TitleMatch {
     static <T> Match<T> find(String original,String russian,List<Candidate<T>> candidates){
         String org=normalize(original),rus=normalize(russian);
         Map<String,Candidate<T>> unique=new LinkedHashMap<>();
-        for(Candidate<T> c:candidates)if(!c.id.isEmpty())unique.putIfAbsent(c.id,c);
+        for(Candidate<T> c:candidates)if(!c.id.isEmpty())unique.merge(c.id,c,(first,extra)->{
+            List<String> names=new ArrayList<>(first.names);
+            names.add(extra.primary);names.addAll(extra.names);
+            return new Candidate<>(first.id,first.primary,names,first.item);
+        });
         List<Ranked<T>> ranked=new ArrayList<>();
         for(Candidate<T> c:unique.values()){
             String primary=normalize(c.primary);
@@ -53,12 +74,13 @@ final class TitleMatch {
             for(String name:c.names){
                 String v=normalize(name);o=Math.max(o,score(org,v,false));r=Math.max(r,score(rus,v,false));
             }
-            ranked.add(new Ranked<>(c,o,r));
+            if(o>0||r>0)ranked.add(new Ranked<>(c,o,r));
         }
         ranked.sort(Comparator.comparingInt(Ranked<T>::score).reversed());
         List<T> suggestions=new ArrayList<>();
         for(Ranked<T> row:ranked)if(suggestions.size()<8)suggestions.add(row.candidate.item);
         T exact=null;
+        boolean corroborated=false;
         if(!ranked.isEmpty()){
             Ranked<T> top=ranked.get(0);
             boolean conflict=false;
@@ -71,9 +93,12 @@ final class TitleMatch {
                 else if(top.original>=100&&top.russian<100&&other.russian>=100)conflict=true;
             }
             // When an original name is provided, a Russian-only match is a suggestion, not a confirmed sequel.
-            if(!conflict&&(top.original>=100||(org.isEmpty()&&top.russian>=100)))exact=top.candidate.item;
+            if(!conflict&&(top.original>=100||(org.isEmpty()&&top.russian>=100))){
+                exact=top.candidate.item;
+                corroborated=top.original>=100&&top.russian>=100;
+            }
         }
-        return new Match<>(exact,suggestions);
+        return new Match<>(exact,suggestions,corroborated);
     }
 
     private static int score(String query,String candidate,boolean primary){
@@ -82,11 +107,23 @@ final class TitleMatch {
         // Transliteration often differs only by punctuation or spaces. Still manual to avoid collisions.
         String a=query.replace(" ",""),b=candidate.replace(" ","");
         if(a.equals(b)&&a.length()>=5)return 92;
-        if(a.length()<6||b.length()<6||!digits(a).equals(digits(b)))return 0;
-        int limit=Math.min(3,Math.max(1,Math.min(a.length(),b.length())/10));
-        if(Math.abs(a.length()-b.length())>limit)return 0;
-        int edits=distance(a,b);
-        return edits<=limit?85-5*edits:0;
+        boolean sameDigits=digits(a).equals(digits(b));
+        if(a.length()>=6&&b.length()>=6&&sameDigits){
+            int limit=Math.min(3,Math.max(1,Math.min(a.length(),b.length())/10));
+            if(Math.abs(a.length()-b.length())<=limit){
+                int edits=distance(a,b);
+                if(edits<=limit)return 85-5*edits;
+            }
+        }
+        // Useful for translated names with a different qualifier or subtitle.
+        // Never high enough for automatic import, especially across seasons.
+        Set<String> qWords=new HashSet<>(Arrays.asList(query.split(" ")));
+        Set<String> cWords=new HashSet<>(Arrays.asList(candidate.split(" ")));
+        int shorter=Math.min(qWords.size(),cWords.size());
+        qWords.retainAll(cWords);
+        if(shorter>=2&&qWords.size()>=2&&2*qWords.size()>=shorter)
+            return sameDigits?65:45;
+        return 0;
     }
 
     private static String digits(String s){return s.replaceAll("[^0-9]+"," ").trim();}

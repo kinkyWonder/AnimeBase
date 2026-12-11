@@ -129,54 +129,64 @@ final class NativeScreens {
 
     static void detail(MainActivity a){
         Entry i=a.current;if(i==null)return;
+        int available=Math.round(a.body.getResources().getDisplayMetrics().widthPixels
+            /a.body.getResources().getDisplayMetrics().density)-32;
+        int posterWidth=Math.min(250,Math.max(128,Math.round(available*.59f)));
+        int posterHeight=Math.round(posterWidth*1.48f);
         FrameLayout hero=new FrameLayout(a);
-        hero.setBackground(a.ui.shape(panel(a),30,0));hero.setClipToOutline(true);
-        if(!safe(i.poster).isEmpty()){
-            ImageView backdrop=a.poster(i,350,245);backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            backdrop.setAlpha(.31f);backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            if(Build.VERSION.SDK_INT>=31)backdrop.setRenderEffect(RenderEffect.createBlurEffect(dp(a,22),dp(a,22),Shader.TileMode.CLAMP));
-            hero.addView(backdrop,new FrameLayout.LayoutParams(-1,-1));
-        }
-        View fade=new View(a);GradientDrawable fadeGradient=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{Color.TRANSPARENT,Color.TRANSPARENT,bg(a)});fade.setBackground(fadeGradient);
-        hero.addView(fade,new FrameLayout.LayoutParams(-1,-1));
-        ImageView poster=a.poster(i,142,201);
-        FrameLayout.LayoutParams posterParams=new FrameLayout.LayoutParams(dp(a,142),dp(a,201),Gravity.CENTER);
-        hero.addView(poster,posterParams);
-        TextView back=action(a,"← Назад",a::back);
-        FrameLayout.LayoutParams backParams=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START);
-        backParams.setMargins(dp(a,8),dp(a,8),0,0);hero.addView(back,backParams);
-        a.body.addView(hero,lp(-1,dp(a,244)));a.ui.enter(hero,3,0);spacer(a,a.body,14);
-        add(a.body,title(a,i.name(),33));
-        if(!safe(i.original).isEmpty()&&!i.name().equals(i.original)){
-            spacer(a,a.body,3);add(a.body,txt(a,i.original,12,muted(a)));
-        }
-        spacer(a,a.body,11);LinearLayout record=surface(a,a.body);
-        cell(a,record,"Мой список",label(a,i.list)+"  ›",()->{
+        hero.setBackground(a.ui.shape(bg(a),28,0));hero.setClipToOutline(true);
+        ImageView backdrop=a.poster(i,Math.max(240,available),posterHeight+24);
+        backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);backdrop.setAlpha(.32f);
+        backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        if(Build.VERSION.SDK_INT>=31)backdrop.setRenderEffect(RenderEffect.createBlurEffect(dp(a,19),dp(a,19),Shader.TileMode.CLAMP));
+        hero.addView(backdrop,new FrameLayout.LayoutParams(-1,-1));
+        View fade=new View(a);fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x15000000,Color.TRANSPARENT,bg(a)}));hero.addView(fade,new FrameLayout.LayoutParams(-1,-1));
+        ImageView poster=a.poster(i,posterWidth,posterHeight);
+        FrameLayout.LayoutParams posterParams=new FrameLayout.LayoutParams(dp(a,posterWidth),dp(a,posterHeight),Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+        posterParams.topMargin=dp(a,6);hero.addView(poster,posterParams);
+        TextView back=detailButton(a,"‹","Назад",a::back);back.setTextSize(25);
+        FrameLayout.LayoutParams backParams=new FrameLayout.LayoutParams(dp(a,44),dp(a,44),Gravity.TOP|Gravity.START);
+        backParams.setMargins(dp(a,5),dp(a,5),0,0);hero.addView(back,backParams);
+        a.body.addView(hero,lp(-1,dp(a,posterHeight+22)));
+        TextView title=txt(a,i.name(),i.name().length()>75?24:29,textColor(a));
+        title.setTypeface(a.ui.strong());title.setLineSpacing(dp(a,3),1f);add(a.body,title);
+        String secondary=!safe(i.original).isEmpty()&&!i.name().equals(i.original)?i.original:"";
+        if(i.adult)secondary=secondary.isEmpty()?"18+":secondary+"  ·  18+";
+        if(!secondary.isEmpty()){spacer(a,a.body,6);add(a.body,txt(a,secondary,13,muted(a)));}
+        spacer(a,a.body,15);
+
+        LinearLayout tools=row(a);
+        TextView list=detailButton(a,"⌄  "+label(a,i.list),"Список: "+label(a,i.list),()->{
             String[] options=Arrays.copyOf(a.repo.labels,5);options[4]="Не в списке";
-            choose(a,"Мой список",options,i.list<0?4:i.list,k->{i.list=k==4?-1:k;a.repo.save(i);a.refresh();});
+            choose(a,"Мой список",options,i.list<0?4:i.list,k->{i.list=k==4?-1:k;a.repo.save(i);a.invalidateCatalog();a.refresh();});
         });
+        list.setMinHeight(dp(a,48));
+        tools.addView(list,new LinearLayout.LayoutParams(0,-2,1.35f));
         if(canRate(i)){
-            if(a.repo.review||RatingMath.complete(i.aspects,i.aspectScale)){
-                cell(a,record,"Моя оценка",a.repo.ratingLabel(i)+"  ›",()->detailedRating(a,i));
-            }else add(record,quickStars(a,i));
+            double score=a.repo.overall(i);
+            TextView rating=detailButton(a,score<0?"Оценить":a.repo.ratingLabel(i),"Изменить оценку",()->{
+                if(a.repo.review||RatingMath.complete(i.aspects,i.aspectScale))detailedRating(a,i);
+                else present(a,dialog(a).setTitle("Моя оценка").setView(quickStars(a,i))
+                    .setPositiveButton("Готово",(d,w)->a.refresh()).setOnDismissListener(d->a.refresh()).create());
+            });
+            LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,-2,1f);params.setMarginStart(dp(a,7));
+            tools.addView(rating,params);
         }
-        lastSeparatorOff(record);spacer(a,a.body,11);
-        String facts=facts(i.year,kind(i.kind),status(i.status),i.episodes>0?i.episodes+" эп.":"",i.duration>0?i.duration+" мин.":"");
-        if(!facts.isEmpty())add(a.body,txt(a,facts,13,muted(a)));
-        if(!i.genres.isEmpty()){spacer(a,a.body,5);add(a.body,txt(a,TextUtils.join(", ",i.genres),13,textColor(a)));}
-        if(!safe(i.description).isEmpty()){section(a,a.body,"Описание");add(a.body,txt(a,i.description,14,textColor(a)));}
-        section(a,a.body,"Моя запись");
-        LinearLayout notes=surface(a,a.body);
-        cell(a,notes,"Моё название",safe(i.alias).isEmpty()?"Не задано  ›":i.alias+"  ›",()->{
-            edit(a,"Моё название",i.alias,"Необязательно",v->{i.alias=v;a.repo.save(i);a.refresh();});
-        });
-        if(hasReview(i))cell(a,notes,"Старые заметки","Редактировать  ›",()->review(a,i));
-        if(i.list==0)cell(a,notes,"Дата просмотра",safe(i.watched).isEmpty()?"Не задана  ›":i.watched+"  ›",()->date(a,i));
-        cell(a,notes,"Личные жанры",i.personal.isEmpty()?"Добавить  ›":TextUtils.join(", ",i.personal)+"  ›",()->personal(a,i));
-        if(i.list>=0)cell(a,notes,"Коллекции",i.collections.isEmpty()?"Добавить  ›":TextUtils.join(", ",i.collections)+"  ›",()->collections(a,i));
-        lastSeparatorOff(notes);List<Entry> related=new ArrayList<>();
-        for(Entry item:i.related)if(!item.key.equals(i.key)&&a.repo.isVisible(item))related.add(item);
+        TextView more=detailButton(a,"⋮","Дополнительные действия",()->{});more.setTextSize(23);
+        LinearLayout.LayoutParams moreParams=lp(dp(a,46),dp(a,48));moreParams.setMarginStart(dp(a,7));tools.addView(more,moreParams);
+        a.ui.on(more,()->detailMenu(a,i,more));
+        add(a.body,tools);spacer(a,a.body,19);
+
+        detailFact(a,"◷",facts(i.year,kind(i.kind),status(i.status)));
+        detailFact(a,"▤",facts(i.episodes>0?i.episodes+" эп.":"",i.duration>0?"≈ "+i.duration+" мин.":""));
+        if(!i.genres.isEmpty())detailFact(a,"◇",TextUtils.join("  ·  ",i.genres));
+        if(!safe(i.description).isEmpty()){
+            section(a,a.body,"Описание");
+            TextView about=txt(a,i.description,15,textColor(a));about.setLineSpacing(dp(a,4),1f);add(a.body,about);
+        }
+        List<Entry> related=new ArrayList<>();
+        for(Entry item:i.related)if(!item.key.equals(i.key)&&a.repo.libraryVisible(item))related.add(item);
         if(!related.isEmpty()){
             section(a,a.body,"Связанные релизы");LinearLayout companions=surface(a,a.body);
             for(Entry item:related){
@@ -192,6 +202,49 @@ final class NativeScreens {
         }
         spacer(a,a.body,18);
     }
+
+    private static TextView detailButton(MainActivity a,String title,String description,Runnable run){
+        TextView v=action(a,title,run);v.setContentDescription(description);v.setMinHeight(dp(a,48));
+        v.setMaxLines(2);v.setEllipsize(TextUtils.TruncateAt.END);
+        touch(a,v,panel(a),23,a.ui.palette(0xffc2b9ae,0xff555056,0xff354355));
+        return v;
+    }
+
+    private static void detailFact(MainActivity a,String symbol,String text){
+        if(text.isEmpty())return;
+        LinearLayout line=row(a);pad(a,line,1,6);
+        TextView tag=txt(a,symbol,17,muted(a));tag.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        line.addView(tag,lp(dp(a,30),-2));line.addView(txt(a,text,15,textColor(a)),new LinearLayout.LayoutParams(0,-2,1));
+        add(a.body,line);
+    }
+
+    private static void detailMenu(MainActivity a,Entry item,View anchor){
+        android.widget.PopupMenu menu=new android.widget.PopupMenu(a,anchor);
+        if(item.list==0)menu.getMenu().add(0,1,0,"Дата просмотра");
+        menu.getMenu().add(0,2,1,"Моё название");
+        menu.getMenu().add(0,3,2,"Личные жанры");
+        menu.getMenu().add(0,4,3,"Коллекции");
+        if(hasReview(item))menu.getMenu().add(0,5,4,"Старые заметки");
+        menu.getMenu().add(0,6,5,a.repo.isHidden(item.key)?"Вернуть в каталог":"Скрыть из каталога");
+        menu.setOnMenuItemClickListener(m->{
+            switch(m.getItemId()){
+                case 1: date(a,item);break;
+                case 2: edit(a,"Моё название",item.alias,"Необязательно",value->{
+                    if(value.length()>200){a.message("Название должно быть не длиннее 200 символов");return;}
+                    item.alias=value;a.repo.save(item);a.refresh();
+                });break;
+                case 3: personal(a,item);break;
+                case 4: collections(a,item);break;
+                case 5: review(a,item);break;
+                case 6:
+                    boolean hidden=!a.repo.isHidden(item.key);
+                    a.repo.setHidden(item,hidden);a.invalidateCatalog();a.refresh();
+                    a.message(hidden?"Скрыто из каталога. Закладки на месте.":"Снова видно в каталоге.");break;
+                default:return false;
+            }
+            return true;
+        });menu.show();
+    }
     private static boolean hasReview(Entry i){return !safe(i.liked).isEmpty()||!safe(i.disliked).isEmpty();}
     private static LinearLayout quickStars(MainActivity a,Entry item){
         if(a.repo.review||RatingMath.complete(item.aspects,item.aspectScale)){
@@ -200,42 +253,10 @@ final class NativeScreens {
             return holder;
         }
         int max=a.repo.scale;
-        return stars(a,"Моя оценка",max,RatingMath.convert(item.score,item.scale,max),value->{
-            item.score=value;item.scale=max;a.repo.save(item);
-        });
-    }
-
-    private static LinearLayout stars(MainActivity a,String label,int max,int initial,java.util.function.IntConsumer onPick){
-        LinearLayout shell=col(a),headline=row(a);int[] chosen={initial};
-        TextView value=txt(a,"",13,muted(a)),name=txt(a,label,15,textColor(a));
-        headline.addView(name,new LinearLayout.LayoutParams(0,-2,1));
-        headline.addView(value,lp(-2,-2));
-        ArrayList<TextView> buttons=new ArrayList<>();
-        Runnable paint=()->{
-            value.setText(RatingMath.label(chosen[0],max));
-            for(int j=0;j<buttons.size();j++){
-                boolean on=chosen[0]>=j, selected=chosen[0]==j;
-                TextView button=buttons.get(j);
-                button.setText(j==0?"0":(on?"★":"☆")+"\n"+j);
-                button.setTextColor(selected?accent(a):on?textColor(a):muted(a));button.setSelected(selected);
-                touch(a,button,selected?panel(a):Color.TRANSPARENT,13,selected?accent(a):Color.TRANSPARENT);
-            }
-        };
-        add(shell,headline);
-        for(int start=0;start<=max;start+=6){
-            LinearLayout strip=row(a);
-            int end=Math.min(max,start+5);
-            for(int n=start;n<=end;n++){
-                final int picked=n;
-                TextView v=txt(a,"",15,textColor(a));v.setGravity(Gravity.CENTER);
-                v.setContentDescription(label+": "+n+" из "+max);
-                a.ui.on(v,()->{chosen[0]=picked;onPick.accept(picked);paint.run();});
-                buttons.add(v);strip.addView(v,new LinearLayout.LayoutParams(0,dp(a,48),1));
-            }
-            if(end-start<5)strip.addView(new View(a),new LinearLayout.LayoutParams(0,1,5-end+start));
-            add(shell,strip);
-        }
-        paint.run();return shell;
+        return RatingControls.rating(a,"Моя оценка",max,RatingMath.convert(item.score,item.scale,max),
+            size(a,15),null,value->{
+                item.score=value;item.scale=max;a.repo.save(item);
+            });
     }
 
     private static void detailedRating(MainActivity a,Entry item){
@@ -250,7 +271,8 @@ final class NativeScreens {
         };
         for(int i=0;i<values.length;i++){
             int axis=i;spacer(a,content,9);
-            add(content,stars(a,RatingMath.LABELS[i],max,values[i],n->{values[axis]=n;update.run();}));
+            add(content,RatingControls.rating(a,RatingMath.LABELS[i],max,values[i],size(a,15),
+                n->{values[axis]=n;update.run();},null));
         }
         update.run();
         android.widget.ScrollView scroll=new android.widget.ScrollView(a);scroll.addView(content);
@@ -325,17 +347,18 @@ final class NativeScreens {
         else dialog.setMultiChoiceItems(names,checked,(d,n,on)->checked[n]=on).setPositiveButton("Сохранить",(d,w)->{
             i.collections.clear();for(int n=0;n<names.length;n++)if(checked[n])i.collections.add(names[n]);a.repo.save(i);a.refresh();
         });
-        present(a,dialog.setNeutralButton("Создать",(d,w)->edit(a,"Новая коллекция","","Название",v->{
-            if(v.isEmpty()||v.length()>80){a.message("Укажи короткое название");return;}
-            a.repo.addCollection(v);if(!i.collections.contains(v))i.collections.add(v);a.repo.save(i);a.refresh();
+        present(a,dialog.setNeutralButton("Создать",(d,w)->CollectionEditor.open(a,"",i,()->{
+            Entry updated=a.repo.find(i.key);
+            if(updated!=null)a.current=updated;
+            a.refresh();
         })).setNegativeButton("Отмена",null).create());
     }
 
     static void quick(MainActivity a){
-        backTitle(a,"Быстрая оценка");add(a.body,txt(a,"Коснись нужной звезды. Оценка сохранится сразу.",13,muted(a)));spacer(a,a.body,9);
+        backTitle(a,"Быстрая оценка");add(a.body,txt(a,"Передвинь ползунок. Быстрая оценка сохранится при отпускании.",13,muted(a)));spacer(a,a.body,9);
         boolean any=false;
         for(Entry item:a.repo.entries()){
-            if(item.list!=0||a.repo.overall(item)>=0||!a.repo.isVisible(item))continue;any=true;
+            if(item.list!=0||a.repo.overall(item)>=0||!a.repo.libraryVisible(item))continue;any=true;
             LinearLayout card=surface(a,a.body);pad(a,card,11,9);
             LinearLayout heading=row(a);heading.addView(a.poster(item,58,81),lp(dp(a,58),dp(a,81)));
             TextView n=title(a,item.name(),22);n.setPadding(dp(a,12),0,0,0);heading.addView(n,new LinearLayout.LayoutParams(0,-2,1));
@@ -352,7 +375,7 @@ final class NativeScreens {
             if(!item.hidden&&!a.repo.isHidden(item.key))continue;if(item.adult&&!a.repo.adultEnabled)continue;any=true;
             LinearLayout r=row(a);pad(a,r,2,6);r.addView(a.poster(item,35,49),lp(dp(a,35),dp(a,49)));
             TextView n=txt(a,item.name(),15,textColor(a));n.setPadding(dp(a,9),0,dp(a,5),0);r.addView(n,new LinearLayout.LayoutParams(0,-2,1));
-            r.addView(action(a,"Вернуть",()->{a.repo.setHidden(item,false);a.refresh();}));add(a.body,r);rule(a,a.body);
+            r.addView(action(a,"Вернуть",()->{a.repo.setHidden(item,false);a.invalidateCatalog();a.refresh();}));add(a.body,r);rule(a,a.body);
         }
         if(!any)add(a.body,txt(a,"Скрытых тайтлов нет.",14,muted(a)));
     }
@@ -398,28 +421,22 @@ final class NativeScreens {
     private static void ratingSettings(MainActivity a){
         backTitle(a,"Оценивание");
         LinearLayout lists=surface(a,a.body);
-        cell(a,lists,"Шкала звёзд","0–"+a.repo.scale+"  ›",()->
-            choose(a,"Шкала звёзд",new String[]{"0–10","0–5"},a.repo.scale==5?1:0,n->{a.repo.scale=n==1?5:10;a.repo.saveSettings();a.refresh();}));
+        cell(a,lists,"Шкала оценок","0–"+a.repo.scale+"  ›",()->
+            choose(a,"Шкала оценок",new String[]{"0–10","0–5"},a.repo.scale==5?1:0,n->{a.repo.scale=n==1?5:10;a.repo.saveSettings();a.refresh();}));
         Switch review=switcher(a,"Детальная оценка",a.repo.review);
         review.setOnCheckedChangeListener((w,on)->{a.repo.review=on;a.repo.saveSettings();});
         add(lists,review);
-        section(a,a.body,"Что важнее");
-        add(a.body,txt(a,"Порядок влияет на итог во всех детальных оценках: сверху вниз 40%, 30%, 20%, 10%. Нажми на строку, чтобы поменять её местами с другим критерием.",14,muted(a)));
+        section(a,a.body,"Приоритет аспектов");
+        add(a.body,txt(a,"Потяни за ручку и поменяй порядок. Сверху вниз: 40%, 30%, 20%, 10%. Можно также нажать на аспект, чтобы выбрать его позицию.",14,muted(a)));
         spacer(a,a.body,10);
         LinearLayout priority=surface(a,a.body);
-        for(int idx=0;idx<RatingMath.COUNT;idx++){
-            final int i=idx;
-            cell(a,priority,(idx+1)+". "+RatingMath.LABELS[a.repo.priorities[idx]],(40-idx*10)+"%  ↕",()->{
-                int[] next=a.repo.priorities.clone();
-                String[] order=new String[RatingMath.COUNT];
-                for(int j=0;j<order.length;j++)order[j]=(j+1)+". "+RatingMath.LABELS[next[j]];
-                choose(a,"Поменять местами с…",order,i,j->{
-                    int previous=next[i];next[i]=next[j];next[j]=previous;
-                    a.repo.priorities=next;a.repo.saveSettings();a.refresh();
-                });
-            });
-        }
-        lastSeparatorOff(priority);
+        add(priority,RatingControls.priorities(a,a.repo.priorities,size(a,14),next->{
+            a.repo.priorities=next;a.repo.saveSettings();
+        },(order,from,select)->{
+            String[] positions=new String[order.length];
+            for(int j=0;j<order.length;j++)positions[j]=(j+1)+". "+RatingMath.LABELS[order[j]];
+            choose(a,"Переместить: "+RatingMath.LABELS[order[from]],positions,from,select::accept);
+        }));
     }
 
     private static void librarySettings(MainActivity a){
@@ -452,16 +469,34 @@ final class NativeScreens {
             choose(a,"Адрес API",options,Arrays.asList(options).indexOf(a.repo.host),n->{a.repo.host=options[n];a.repo.saveSettings();a.invalidateCatalog();a.refresh();});
         });
         cell(a,catalog,"Проверить подключение","›",()->testHost(a));
+        cell(a,catalog,"Источники обложек",a.repo.coverFallback?"Шикимори + MAL  ›":"Шикимори  ›",()->
+            choose(a,"Источники обложек",new String[]{"Шикимори + запасной MyAnimeList","Только Шикимори"},
+                a.repo.coverFallback?0:1,n->{a.repo.coverFallback=n==0;a.repo.saveSettings();a.clearPosterMisses();a.refresh();}));
         Switch ona=switcher(a,"Скрывать все ONA",a.repo.hideOna);
         ona.setOnCheckedChangeListener((w,on)->{a.repo.hideOna=on;a.repo.saveSettings();a.invalidateCatalog();});
         add(catalog,ona);rule(a,catalog);
         cell(a,catalog,"Скрывать вышедшее до года",a.repo.minYear==0?"Выкл.  ›":a.repo.minYear+"  ›",()->yearFloor(a));
-        Switch adults=switcher(a,"Показывать хентай (18+)",a.repo.adultEnabled);
+        Switch adults=switcher(a,"Разрешить поиск RX (18+)",a.repo.adultEnabled);
         adults.setOnCheckedChangeListener((w,on)->{
             a.repo.adultEnabled=on;a.repo.saveSettings();a.invalidateCatalog();
         });add(catalog,adults);
-        TextView adultHint=txt(a,"Открывает отдельную вкладку «18+» для тайтлов с рейтингом RX в Шикимори.",12,muted(a));
-        pad(a,adultHint,8,7);add(catalog,adultHint);
+        TextView adultHint=txt(a,"В фильтрах появится переключатель «Поиск по 18+ аниме». Без него тайтлы RX не показываются в каталоге.",12,muted(a));
+        pad(a,adultHint,8,7);add(catalog,adultHint);rule(a,catalog);
+        int hiddenCount=Integer.bitCount(a.repo.suppressedListsMask);
+        cell(a,catalog,"Скрывать статусы в лентах",hiddenCount==0?"Нет  ›":hiddenCount+"  ›",()->{
+            String[] labels=a.repo.labels.clone();
+            boolean[] checked=new boolean[labels.length];
+            for(int i=0;i<checked.length;i++)checked[i]=(a.repo.suppressedListsMask&(1<<i))!=0;
+            AlertDialog picker=dialog(a).setTitle("Скрывать из лент")
+                .setMultiChoiceItems(labels,checked,(d,n,on)->checked[n]=on)
+                .setPositiveButton("Применить",(d,w)->{
+                    int mask=0;for(int i=0;i<checked.length;i++)if(checked[i])mask|=1<<i;
+                    a.repo.suppressedListsMask=mask;a.repo.saveSettings();a.invalidateCatalog();a.refresh();
+                }).setNegativeButton("Отмена",null).create();
+            present(a,picker);
+        });
+        TextView feedHint=txt(a,"Действует на «Главную», «Онгоинги» и «Анонсы». Списки и поиск по названию не меняются.",12,muted(a));
+        pad(a,feedHint,8,7);add(catalog,feedHint);
     }
 
     private static void yearFloor(MainActivity a){

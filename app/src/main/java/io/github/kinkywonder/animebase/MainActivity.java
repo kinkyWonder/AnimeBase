@@ -8,6 +8,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.res.ColorStateList;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -33,6 +34,7 @@ import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -58,7 +60,7 @@ import java.util.Objects;
 import static io.github.kinkywonder.animebase.NativeUi.*;
 
 public final class MainActivity extends Activity {
-    private static final String[] TAB_NAMES={"Онгоинги","Анонсы","Поиск"};
+    private static final String[] TAB_NAMES={"Главная","Онгоинги","Анонсы"};
     private static final String[] ROOT_NAMES={"Главная","Списки","Настройки"};
     private static final String[] ROOT_PAGES={"home","lists","settings"};
     private static final int IMPORT_CODE=28, EXPORT_CODE=27, PAGE_SIZE=NativeLibrary.PAGE_SIZE;
@@ -78,12 +80,28 @@ public final class MainActivity extends Activity {
     private final LruCache<String,Bitmap> bitmaps=new LruCache<String,Bitmap>(15*1024*1024){
         @Override protected int sizeOf(String key,Bitmap image){return image.getAllocationByteCount();}
     };
+    private final LruCache<String,Long> missingPosters=new LruCache<>(280);
+    // Mutated only on the main thread; every visible copy of an anime shares one load.
+    private final Map<String,ArrayList<PosterBinding>> pendingPosters=new HashMap<>();
+    private static final class PosterBinding{
+        final NativeLibrary.Entry entry;
+        final java.lang.ref.WeakReference<ImageView> target;
+        PosterBinding(NativeLibrary.Entry entry,ImageView target){
+            this.entry=entry;this.target=new java.lang.ref.WeakReference<>(target);
+        }
+    }
     private final ArrayDeque<Route> history=new ArrayDeque<>();
     private final Map<String,Integer> scrolls=new HashMap<>();
     private final ArrayList<NativeLibrary.Entry> result=new ArrayList<>();
-    private Map<String,String> knownGenres=new LinkedHashMap<>();
-    private String genre="", kind="", year="", status="", query="";
-    private int catalogTab=0,lastBrowse=0,listTab=0,catalogPage=1,requestRound;
+    private Map<String,String> knownGenres=new LinkedHashMap<>(), rxGenres=new LinkedHashMap<>();
+    private final NativeBrowseFilters browseFilters=new NativeBrowseFilters(), searchFilters=new NativeBrowseFilters(),
+        adultFilters=new NativeBrowseFilters();
+    private SharedPreferences browsePreferences;
+    private NativeBrowseFilters appliedFilters(){return adultOnly()?adultFilters:searchTab()?searchFilters:browseFilters;}
+    private String query="";
+    private boolean rxSearch;
+    private Runnable pendingCatalog;
+    private int catalogTab=0,listTab=0,catalogPage=1,requestRound;
     private final int[] sorts={0,0,0,0};
     private final String[] listFilters={"","","",""};
     private String page="home", collection="";
@@ -113,6 +131,10 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         repo=new NativeLibrary(this);
+        browsePreferences=getSharedPreferences("catalog-filters-v1",MODE_PRIVATE);
+        browseFilters.restore(browsePreferences,"browse");
+        searchFilters.restore(browsePreferences,"search");
+        adultFilters.restore(browsePreferences,"rx");
         ui=new NativeUi(this);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
@@ -173,14 +195,16 @@ public final class MainActivity extends Activity {
     private boolean light(){return "light".equals(repo.theme);}
     private int bg(){return ui.palette(0xfffffbf4,BG,Color.BLACK);}
     private int border(){return ui.palette(0xffded7cf,LINE,0xff29313b);}
-    private void normalizeFormat(){
-        if(repo.hideOna&&"ona".equals(kind))kind="";
-        if(CatalogFilters.older(year,repo.minYear))year="";
-        if(!repo.adultEnabled){
-            if(catalogTab==3)catalogTab=0;
-        }
+    private void normalizeFormat(){if(!repo.adultEnabled)rxSearch=false;}
+    private boolean adultOnly(){return rxSearch&&repo.adultEnabled;}
+    private boolean searchTab(){return adultOnly()||!query.trim().isEmpty();}
+    private CatalogQuery buildQuery(){
+        CatalogQuery.Feed feed=searchTab()?CatalogQuery.Feed.SEARCH:catalogTab==1?CatalogQuery.Feed.ONGOING:
+            catalogTab==2?CatalogQuery.Feed.ANNOUNCEMENTS:CatalogQuery.Feed.TRENDING;
+        NativeBrowseFilters f=appliedFilters();
+        return new CatalogQuery(feed,query.trim(),f.fromYear,f.toYear,f.includeKinds,f.excludeKinds,
+            f.includeGenres,f.excludeGenres,adultOnly(),f.status);
     }
-    private boolean searchTab(){return catalogTab>=2;}
     private int panel(){return ui.palette(0xfff3ece4,0xff302c29,Color.BLACK);}
     private void redraw(int y){
         cancelFilterHeight();
@@ -253,15 +277,17 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams tileSize=ui.size(52,51);tileSize.leftMargin=ui.dp(8);
         searchRow.addView(tile,tileSize);
         header.addView(searchRow,ui.size(-1,-2));
-        filters=ui.row();LinearLayout.LayoutParams fl=ui.size(-1,-2);fl.topMargin=ui.dp(8);header.addView(filters,fl);
+        filters=ui.column();LinearLayout.LayoutParams fl=ui.size(-1,-2);fl.topMargin=ui.dp(8);header.addView(filters,fl);
         homeTabs=ui.row();LinearLayout.LayoutParams tabSize=ui.size(-1,44);tabSize.topMargin=ui.dp(8);header.addView(homeTabs,tabSize);
         ui.on(tile,this::toggleFilters);
         searchBox.setOnEditorActionListener((v,a,event)->{closeKeyboard();return true;});
         searchBox.addTextChangedListener(new TextWatcher(){
             @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             @Override public void onTextChanged(CharSequence s,int start,int before,int count){
-                if(updatingSearch)return;query=s.toString();int next=catalogTab==3?3:query.trim().isEmpty()?lastBrowse:2;
-                if(next!=catalogTab){catalogTab=next;paintHomeNav();}
+                if(updatingSearch)return;
+                boolean beforeSearch=searchTab();
+                query=s.toString();
+                if(beforeSearch!=searchTab())paintHomeNav();
                 loadCatalog(false,false);
             }
             @Override public void afterTextChanged(Editable s){}
@@ -273,11 +299,10 @@ public final class MainActivity extends Activity {
     private void paintHomeNav(){
         if(homeTabs==null)return;
         normalizeFormat();
-        drawTabs(homeTabs,repo.adultEnabled?new String[]{"Онгоинги","Анонсы","Поиск","18+"}:TAB_NAMES,catalogTab,index->{
-            if(index!=2){
-                if(index<2)lastBrowse=index;query="";updatingSearch=true;searchBox.setText("");updatingSearch=false;
-                searchBox.clearFocus();closeKeyboard();
-            }
+        if(searchBox!=null)searchBox.setHint(adultOnly()?"Поиск RX 18+":"Поиск аниме");
+        drawTabs(homeTabs,TAB_NAMES,searchTab()?-1:catalogTab,index->{
+            query="";rxSearch=false;updatingSearch=true;searchBox.setText("");updatingSearch=false;
+            searchBox.clearFocus();closeKeyboard();
             catalogTab=index;
             paintHomeNav();loadCatalog(false,false);
         });
@@ -299,7 +324,10 @@ public final class MainActivity extends Activity {
         final float fromAlpha=owner.getVisibility()==View.VISIBLE?owner.getAlpha():.15f;
         cancelFilterHeight();
         if(showFilters){paintFilters();owner.setVisibility(View.VISIBLE);}
-        final int toHeight=showFilters?ui.dp(35):0,toGap=showFilters?ui.dp(8):0;
+        final int width=owner.getWidth()>0?owner.getWidth():Math.max(ui.dp(160),getResources().getDisplayMetrics().widthPixels-ui.dp(32));
+        if(showFilters)owner.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+        final int toHeight=showFilters?owner.getMeasuredHeight():0,toGap=showFilters?ui.dp(8):0;
         final float toAlpha=showFilters?1f:.15f;
         ValueAnimator animation=ValueAnimator.ofFloat(0f,1f);
         filterHeight=animation;
@@ -332,28 +360,48 @@ public final class MainActivity extends Activity {
         filters.removeAllViews();
         filters.setVisibility(showFilters?View.VISIBLE:View.GONE);
         if(!showFilters)return;
-        if(searchTab())addFilter("Статус",status,ListChoice.status(),v->{status=v;catalogChanged();});
-        Map<String,String> g=new LinkedHashMap<>();
-        if(knownGenres.isEmpty()){g.put("4","Комедия");g.put("8","Драма");g.put("10","Фэнтези");g.put("24","Фантастика");}
-        else g.putAll(knownGenres);
-        addFilter("Жанры",genre,g,v->{genre=v;catalogChanged();});
-        Map<String,String> formats=new LinkedHashMap<>(KINDS);
-        if(repo.hideOna)formats.remove("ona");
-        addFilter("Формат",kind,formats,v->{kind=v;catalogChanged();});
-        Map<String,String> years=new LinkedHashMap<>();
-        int first=java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)+4;
-        for(int i=first;i>=Math.max(1907,repo.minYear);i--)years.put(String.valueOf(i),String.valueOf(i));
-        addFilter("Год",year,years,v->{year=v;catalogChanged();});
+        if(repo.adultEnabled){
+            Switch mode=new Switch(this);
+            mode.setText("Поиск по 18+ аниме");mode.setTextSize(13);mode.setTypeface(ui.strong());
+            mode.setTextColor(ui.ink(TEXT));mode.setPadding(ui.dp(4),0,ui.dp(3),0);
+            mode.setChecked(adultOnly());mode.setContentDescription("Поиск только по тайтлам рейтинга RX");
+            filters.addView(mode,ui.size(-1,43));
+            mode.setOnCheckedChangeListener((w,on)->{
+                rxSearch=on;
+                paintHomeNav();loadCatalog(false,false);
+            });
+        }
+        final NativeBrowseFilters f=appliedFilters();
+        final Map<String,String> genres=adultOnly()?rxGenres:knownGenres;
+        Map<String,String> formatNames=new LinkedHashMap<>(KINDS);
+        formatNames.put("cm","Реклама");formatNames.put("pv","Проморолик");
+        LinearLayout row=ui.row();
+        filters.addView(row,ui.size(-1,38));
+        addFilter(row,NativeBrowseFilters.label("Жанры",f.includeGenres,f.excludeGenres),()->{
+            closeKeyboard();
+            NativeBrowseFilters.choices(this,"Жанры",genres,f.includeGenres,f.excludeGenres,this::catalogChanged);
+        });
+        addFilter(row,NativeBrowseFilters.label("Форматы",f.includeKinds,f.excludeKinds),()->{
+            closeKeyboard();
+            NativeBrowseFilters.choices(this,"Форматы",formatNames,f.includeKinds,f.excludeKinds,this::catalogChanged);
+        });
+        addFilter(row,f.yearsLabel(),()->{closeKeyboard();f.years(this,this::catalogChanged);});
+        if(searchTab())addFilter(row,ListChoice.status().getOrDefault(f.status,"Статус"),()->{
+            closeKeyboard();choose("Статус",f.status,ListChoice.status(),v->{f.status=v;catalogChanged();});
+        });
     }
-    private void catalogChanged(){paintFilters();loadCatalog(false,false);}
-    private void addFilter(String caption,String value,Map<String,String> options,Value picked){
-        final String label=options.getOrDefault(value,caption);
-        TextView button=ui.action(label+"  ▾",()->choose(caption,value,options,picked));
+    private void catalogChanged(){
+        NativeBrowseFilters settings=appliedFilters();
+        settings.persist(browsePreferences,adultOnly()?"rx":searchTab()?"search":"browse");
+        paintFilters();loadCatalog(false,false);
+    }
+    private void addFilter(LinearLayout row,String label,Runnable action){
+        TextView button=ui.action(label+"  ▾",action);
         button.setSingleLine(true);button.setEllipsize(TextUtils.TruncateAt.END);button.setTextSize(11);
-        button.setPadding(ui.dp(5),0,ui.dp(5),0);button.setMinHeight(ui.dp(35));
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,ui.dp(35),1);
-        if(filters.getChildCount()>0)p.leftMargin=ui.dp(5);
-        filters.addView(button,p);
+        button.setPadding(ui.dp(5),0,ui.dp(5),0);button.setMinHeight(ui.dp(38));
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,ui.dp(38),1);
+        if(row.getChildCount()>0)p.leftMargin=ui.dp(5);
+        row.addView(button,p);
     }
     private interface Value{void set(String value);}
     private interface Index{void set(int value);}
@@ -400,21 +448,27 @@ public final class MainActivity extends Activity {
         }
     }
     private void fetchGenres(){
-        work.execute(()->{try{
-            Map<String,String> data=repo.genres();
-            if(data!=null&&!data.isEmpty())runOnUiThread(()->{
-                if(!isFinishing()){knownGenres=new LinkedHashMap<>(data);if("home".equals(page))paintFilters();}
-            });
-        }catch(Exception ignored){}});
+        final String expectedHost=repo.host;
+        for(boolean adult:new boolean[]{false,true}){
+            if(adult&&!repo.adultEnabled)continue;
+            work.execute(()->{try{
+                Map<String,String> data=repo.genres(adult);
+                if(data!=null&&!data.isEmpty())runOnUiThread(()->{
+                    if(isFinishing()||!expectedHost.equals(repo.host)||adult&&!repo.adultEnabled)return;
+                    if(adult)rxGenres=new LinkedHashMap<>(data);else knownGenres=new LinkedHashMap<>(data);
+                    if("home".equals(page)&&adult==adultOnly())paintFilters();
+                });
+            }catch(Exception ignored){}});
+        }
     }
     private void loadCatalog(boolean append,boolean force){
         if(!"home".equals(page)||results==null)return;
         normalizeFormat();
-        String s=catalogTab==0?"ongoing":catalogTab==1?"anons":status;
-        String q=searchTab()?query.trim():"";
-        boolean adultOnly=catalogTab==3;
-        String y=year,k=kind,g=genre;
-        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.minYear+"\n"+repo.hideOna+"\n"+catalogTab+"\n"+s+"\n"+q+"\n"+y+"\n"+k+"\n"+g;
+        final CatalogQuery requestQuery=buildQuery();
+        NativeBrowseFilters f=appliedFilters();
+        String key=repo.host+"\n"+repo.adultEnabled+"\n"+repo.minYear+"\n"+repo.hideOna+"\n"+repo.suppressedListsMask+
+            "\n"+catalogTab+"\n"+searchTab()+"\n"+adultOnly()+"\n"+query.trim()+"\n"+f.fromYear+"\n"+f.toYear+
+            "\n"+f.status+"\n"+f.includeKinds+"\n"+f.excludeKinds+"\n"+f.includeGenres+"\n"+f.excludeGenres;
         if(!append&&!force&&key.equals(catalogKey)){paintCatalog();return;}
         if(append&&(!catalogMore||catalogWorking))return;
         if(!append){
@@ -423,10 +477,10 @@ public final class MainActivity extends Activity {
         catalogWorking=true;
         paintCatalog();
         int request=++requestRound, requested=append?catalogPage+1:1;
-        handler.removeCallbacksAndMessages(null);
-        handler.postDelayed(()->work.execute(()->{
+        if(pendingCatalog!=null)handler.removeCallbacks(pendingCatalog);
+        pendingCatalog=()->work.execute(()->{
             List<NativeLibrary.Entry> found=null;int raw=0;
-            try {found=repo.search(s,q,y,k,g,requested,adultOnly);raw=repo.currentPageRawCount();}
+            try {found=repo.search(requestQuery,requested);raw=repo.currentPageRawCount();}
             catch(Exception ignored){}
             final List<NativeLibrary.Entry> values=found;final int rawCount=raw;
             runOnUiThread(()->{
@@ -441,32 +495,28 @@ public final class MainActivity extends Activity {
                 }else{catalogMore=false;}
                 if("home".equals(page))paintCatalog();
             });
-        }),append||q.isEmpty()?15:260);
+        });
+        handler.postDelayed(pendingCatalog,append||query.trim().isEmpty()?15:260);
     }
-    private boolean matchesSaved(NativeLibrary.Entry i){
-        if(i.adult!=(catalogTab==3))return false;
-        if(catalogTab==0&&!"ongoing".equals(i.status))return false;
-        if(catalogTab==1&&!"anons".equals(i.status))return false;
-        if(searchTab()&&!status.isEmpty()&&!status.equals(i.status))return false;
-        if(!year.isEmpty()&&!year.equals(i.year)||!kind.isEmpty()&&!kind.equals(i.kind))return false;
-        String genreLabel=knownGenres.get(genre);
-        if(genreLabel!=null&&!i.genres.contains(genreLabel))return false;
-        String q=query.toLowerCase(Locale.ROOT);
+    private boolean matchesSaved(NativeLibrary.Entry i,CatalogQuery requestQuery){
+        if(!repo.isCatalogVisible(i,requestQuery))return false;
+        if(!searchTab()&&catalogTab==0)return false; // saved entries have no trustworthy trend rank
+        String q=query.toLowerCase(Locale.ROOT).trim();
         return !searchTab()||q.isEmpty()||(i.name()+" "+i.title+" "+i.original).toLowerCase(Locale.ROOT).contains(q);
     }
     private boolean visible(NativeLibrary.Entry entry){return repo.visible(entry);}
-    private NativeLibrary.Entry freshest(NativeLibrary.Entry e){
-        NativeLibrary.Entry saved=repo.find(e.key);return saved==null?e:saved;
-    }
     private void paintCatalog(){
         if(results==null||!"home".equals(page))return;
         LinkedHashMap<String,NativeLibrary.Entry> display=new LinkedHashMap<>();
-        if(catalogOffline||searchTab()&&!query.trim().isEmpty())
-            for(NativeLibrary.Entry i:repo.entries())if(matchesSaved(i)&&visible(i))display.put(i.key,i);
+        CatalogQuery activeQuery=buildQuery();
         for(NativeLibrary.Entry raw:result){
-            NativeLibrary.Entry i=freshest(raw);
-            if(visible(i))display.putIfAbsent(i.key,i);
+            if(!repo.isCatalogVisible(raw,activeQuery))continue;
+            // Keep the latest remote metadata; personal attributes may have changed on detail.
+            NativeLibrary.Entry entry=repo.withPersonal(raw);display.putIfAbsent(entry.key,entry);
         }
+        if(catalogOffline||searchTab()&&!query.trim().isEmpty())
+            for(NativeLibrary.Entry entry:repo.entries())
+                if(matchesSaved(entry,activeQuery))display.putIfAbsent(entry.key,entry);
         if(catalogWorking&&!catalogOffline&&display.isEmpty()&&results.getChildCount()==1
                 &&"catalog-loading".equals(results.getChildAt(0).getTag()))return;
         results.removeAllViews();
@@ -474,6 +524,10 @@ public final class MainActivity extends Activity {
             addMessage(results,"Каталог недоступен. Ниже сохранённые результаты, если они есть.");
             results.addView(ui.action("Повторить",()->loadCatalog(false,true)),ui.size(-1,43));
             ui.gap(results,8);
+        }
+        if(!searchTab()&&catalogTab==0&&!catalogWorking&&!catalogOffline){
+            addMessage(results,"Популярные релизы за 90 дней");
+            ui.gap(results,6);
         }
         final int revealFrom=nextReveal;nextReveal=-1;
         int order=0;
@@ -495,7 +549,7 @@ public final class MainActivity extends Activity {
         ArrayList<NativeLibrary.Entry> list=new ArrayList<>();
         int pending=0;
         for(NativeLibrary.Entry i:repo.entries()){
-            if(!visible(i)||i.list!=listTab)continue;
+            if(!repo.libraryVisible(i)||i.list!=listTab)continue;
             if(listTab==0&&repo.overall(i)<0)pending++;
             if(matchList(i,listFilters[listTab]))list.add(i);
         }
@@ -545,7 +599,7 @@ public final class MainActivity extends Activity {
     private void listFilter(){
         Map<String,String> opts=new LinkedHashMap<>();
         for(NativeLibrary.Entry i:repo.entries()){
-            if(i.list!=listTab||!visible(i))continue;
+            if(i.list!=listTab||!repo.libraryVisible(i))continue;
             for(String s:i.genres)opts.put("g:"+s,s);
             for(String s:i.personal)opts.put("p:"+s,"Личный жанр: "+s);
             for(String s:i.collections)opts.put("c:"+s,"Коллекция: "+s);
@@ -586,80 +640,44 @@ public final class MainActivity extends Activity {
         });
     }
     private FrameLayout card(NativeLibrary.Entry item,boolean inList){
-        FrameLayout surface=new FrameLayout(this){
-            private final Path mask=new Path();
-            @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
-                super.onSizeChanged(w,h,oldW,oldH);
-                mask.reset();float r=ui.dp(30);mask.addRoundRect(0,0,w,h,r,r,Path.Direction.CW);
-            }
-            @Override protected void dispatchDraw(Canvas canvas){
-                int save=canvas.save();canvas.clipPath(mask);super.dispatchDraw(canvas);canvas.restoreToCount(save);
-            }
-        };
-        boolean planned=item.list==1;
-        surface.setBackground(ui.gradient(ui.palette(0xfffffbf4,0xff342f2b,Color.BLACK),ui.palette(0xffefe8de,0xff2a2724,Color.BLACK),30,ui.amoled?border():0));
-        ui.ripple(surface,30);
-        LinearLayout line=ui.row();
-        line.setGravity(Gravity.TOP);
-        line.setPadding(ui.dp(10),ui.dp(9),ui.dp(42),ui.dp(9));
-        View poster=poster(item,84,118,20,true);
-        LinearLayout.LayoutParams pp=ui.size(84,118);
-        LinearLayout content=ui.column();
-        content.setPadding(repo.coverRight?0:ui.dp(14),ui.dp(4),repo.coverRight?ui.dp(14):0,0);
-        if(repo.coverRight){
-            line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
-            line.addView(poster,pp);
-        }else{
-            line.addView(poster,pp);
-            line.addView(content,new LinearLayout.LayoutParams(0,-2,1));
+        FrameLayout surface=new FrameLayout(this);
+        surface.setBackground(ui.gradient(ui.palette(0xfffffbf4,0xff342f2b,Color.BLACK),ui.palette(0xffefe8de,0xff2a2724,Color.BLACK),25,ui.amoled?border():0));
+        surface.setClipToOutline(true);ui.ripple(surface,25);
+        LinearLayout shell=ui.column(), line=ui.row();
+        line.setGravity(Gravity.TOP);line.setPadding(ui.dp(10),ui.dp(10),ui.dp(10),ui.dp(10));
+        View image=poster(item,78,109,17,true);LinearLayout.LayoutParams pp=ui.size(78,109);
+        LinearLayout content=ui.column();content.setPadding(repo.coverRight?0:ui.dp(11),0,repo.coverRight?ui.dp(11):0,0);
+        if(repo.coverRight){line.addView(content,new LinearLayout.LayoutParams(0,-2,1));line.addView(image,pp);}
+        else{line.addView(image,pp);line.addView(content,new LinearLayout.LayoutParams(0,-2,1));}
+        LinearLayout header=ui.row();header.setGravity(Gravity.TOP);
+        int titleSize="large".equals(repo.size)?22:"small".equals(repo.size)?17:19;
+        TextView title=ui.text(item.name(),titleSize,TEXT);title.setTypeface(ui.strong());
+        title.setMaxLines(item.name().length()>78?4:3);title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(0,ui.dp(3),0,ui.dp(2));header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        FrameLayout menu=new FrameLayout(this);menu.addView(new Symbol("more",ui.ink(MUTED)),
+            new FrameLayout.LayoutParams(ui.dp(18),ui.dp(18),Gravity.CENTER));
+        menu.setBackground(ui.press(Color.TRANSPARENT,99,0));menu.setContentDescription("Действия: "+item.name());
+        header.addView(menu,ui.size(37,44));ui.on(menu,()->cardMenu(menu,item));content.addView(header,ui.size(-1,-2));
+        String metadata=format(item,!inList&&searchTab());
+        if(!metadata.isEmpty()){
+            TextView meta=ui.text(metadata,"large".equals(repo.size)?14:12,MUTED);meta.setMaxLines(2);content.addView(meta,ui.size(-1,-2));
         }
-        int titleSize="large".equals(repo.size)?22:"small".equals(repo.size)?17:20;
-        TextView title=ui.text(item.name(),titleSize,TEXT);title.setTypeface(ui.strong());title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
-        content.addView(title,ui.size(-1,-2));
-        LinearLayout.LayoutParams metaParams=ui.size(-1,-2);metaParams.topMargin=ui.dp(4);
-        String meta=format(item,!inList&&searchTab());
-        TextView metadata=ui.text(meta,"large".equals(repo.size)?14:12,MUTED);
-        metadata.setSingleLine(true);metadata.setEllipsize(TextUtils.TruncateAt.END);
-        content.addView(metadata,metaParams);
-        TextView genreLine=ui.text(String.join(", ",item.genres),"large".equals(repo.size)?14:12,MUTED);
-        genreLine.setSingleLine(true);genreLine.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams gp=ui.size(-1,-2);gp.topMargin=ui.dp(3);content.addView(genreLine,gp);
-        FrameLayout.LayoutParams lineParam=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP);
-        if(planned)lineParam.bottomMargin=ui.dp(20);
-        surface.addView(line,lineParam);
-        ui.on(surface,()->openDetail(item));
-        surface.setContentDescription(item.name()+(item.list>=0&&item.list<repo.labels.length?", "+repo.labels[item.list]:""));
-        if(planned) {
-            TextView band=ui.text(repo.labels[1],11,0xffdce9ff);
-            band.setGravity(Gravity.CENTER);
-            band.setBackgroundColor(0x90314f85);
-            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,ui.dp(20),Gravity.BOTTOM);
-            surface.addView(band,lp);
+        if(!item.genres.isEmpty()){
+            TextView genres=ui.text(String.join(", ",item.genres),12,MUTED);genres.setMaxLines(2);
+            genres.setEllipsize(TextUtils.TruncateAt.END);genres.setPadding(0,ui.dp(4),0,0);content.addView(genres,ui.size(-1,-2));
         }
         boolean rating=inList&&repo.overall(item)>=0;
-        if(rating||!inList&&!planned&&item.list>=0&&item.list<repo.labels.length){
-            String label=rating?repo.ratingLabel(item):repo.labels[item.list];
-            TextView badge=ui.text(label,rating?20:11,TEXT);
-            badge.setTypeface(ui.strong());
-            badge.setPadding(ui.dp(7),ui.dp(3),ui.dp(7),ui.dp(3));
-            badge.setGravity(Gravity.CENTER);badge.setBackground(ui.shape(ui.palette(0xffeee3d7,0xff36312d,0xff172335),99,0));
-            FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
-            pos.rightMargin=ui.dp(repo.coverRight?37:11);pos.bottomMargin=ui.dp(planned?28:9);
-            surface.addView(badge,pos);
+        if(rating||item.list>=0&&item.list<repo.labels.length&&(!inList||item.list==1)){
+            TextView badge=ui.text(rating?repo.ratingLabel(item):repo.labels[item.list],rating?14:11,TEXT);
+            badge.setTypeface(ui.strong());badge.setPadding(ui.dp(9),ui.dp(5),ui.dp(9),ui.dp(5));
+            badge.setBackground(ui.shape(ui.palette(0xffeee3d7,0xff36312d,0xff172335),99,0));
+            LinearLayout.LayoutParams badgeSize=ui.size(-2,-2);badgeSize.topMargin=ui.dp(7);content.addView(badge,badgeSize);
         }
-        FrameLayout menu=new FrameLayout(this);
-        menu.addView(new Symbol("more",ui.ink(MUTED)),
-            new FrameLayout.LayoutParams(ui.dp(20),ui.dp(20),Gravity.CENTER));
-        menu.setBackground(ui.press(Color.TRANSPARENT,99,0));
-        menu.setContentDescription("Действия: "+item.name());
-        FrameLayout.LayoutParams mp=new FrameLayout.LayoutParams(ui.dp(44),ui.dp(44),Gravity.TOP|Gravity.RIGHT);
-        mp.rightMargin=ui.dp(2);mp.topMargin=ui.dp(1);surface.addView(menu,mp);
-        ui.on(menu,()->cardMenu(menu,item));
-        return surface;
+        shell.addView(line,ui.size(-1,-2));surface.addView(shell,new FrameLayout.LayoutParams(-1,-2));
+        ui.on(surface,()->openDetail(item));return surface;
     }
     private View addCard(LinearLayout parent,NativeLibrary.Entry item,boolean inList){
-        int height=item.list==1?158:138;
-        LinearLayout.LayoutParams p=ui.size(-1,height);p.bottomMargin=ui.dp(11);
+        LinearLayout.LayoutParams p=ui.size(-1,-2);p.bottomMargin=ui.dp(10);
         FrameLayout tile=card(item,inList);parent.addView(tile,p);
         return tile;
     }
@@ -669,12 +687,12 @@ public final class MainActivity extends Activity {
             android.view.MenuItem action=m.getMenu().add(1,i,i,repo.labels[i]);
             if(i==item.list)action.setCheckable(true).setChecked(true);
         }
-        m.getMenu().add(2,20,20,"Не показывать никогда");
+        m.getMenu().add(2,20,20,repo.isHidden(item.key)?"Вернуть в каталог":"Скрыть из каталога");
         m.setOnMenuItemClickListener(it->{
-            if(it.getItemId()==20){repo.setHidden(item,true);message("Скрыто. Вернуть можно в настройках.");}
+            if(it.getItemId()==20){boolean hidden=!repo.isHidden(item.key);repo.setHidden(item,hidden);invalidateCatalog();message(hidden?"Скрыто из каталога. Закладки на месте.":"Снова видно в каталоге.");}
             else{
                 item.list=it.getItemId();if(item.addedAt<=0)item.addedAt=System.currentTimeMillis();
-                repo.save(item);message("Список: "+repo.labels[item.list]);
+                repo.save(item);invalidateCatalog();message("Список: "+repo.labels[item.list]);
             }
             refresh();return true;
         });m.show();
@@ -683,49 +701,52 @@ public final class MainActivity extends Activity {
     private void renderCollections(){
         ui.heading(body,collection.isEmpty()?"Коллекции":collection,38,10);
         if(collection.isEmpty()){
-            body.addView(ui.action("Новая коллекция",()->editCollection("")),ui.size(-1,44));
+            body.addView(ui.action("Новая коллекция",()->CollectionEditor.open(this,"",null,this::refresh)),ui.size(-1,46));
             ui.gap(body,9);
             for(String name:repo.collectionNames()){
                 String chosen=name;
-                TextView t=ui.action(name,()->{collection=chosen;redraw(0);});t.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT);
-                LinearLayout.LayoutParams p=ui.size(-1,47);p.bottomMargin=ui.dp(5);body.addView(t,p);
+                TextView t=ui.action(name,()->{collection=chosen;redraw(0);});t.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+                t.setPadding(ui.dp(14),ui.dp(9),ui.dp(14),ui.dp(9));
+                LinearLayout.LayoutParams p=ui.size(-1,-2);p.bottomMargin=ui.dp(5);body.addView(t,p);
             }
             return;
         }
         String chosen=collection;
         LinearLayout actions=ui.row();
-        actions.addView(ui.action("← Коллекции",()->{collection="";redraw(0);}),new LinearLayout.LayoutParams(0,ui.dp(42),1));
-        actions.addView(ui.action("Переименовать",()->editCollection(chosen)),new LinearLayout.LayoutParams(0,ui.dp(42),1));
-        actions.addView(ui.action("Удалить",()->removeCollection(chosen)),new LinearLayout.LayoutParams(0,ui.dp(42),1));
-        body.addView(actions,ui.size(-1,43));ui.gap(body,10);
+        actions.addView(ui.action("‹ Коллекции",()->{collection="";redraw(0);}),new LinearLayout.LayoutParams(0,ui.dp(44),1));
+        TextView edit=ui.action("Изменить состав",()->CollectionEditor.open(this,chosen,null,this::refresh));
+        LinearLayout.LayoutParams editPos=new LinearLayout.LayoutParams(0,ui.dp(44),1.2f);editPos.setMarginStart(ui.dp(5));
+        actions.addView(edit,editPos);
+        TextView menu=ui.action("⋮",()->{});menu.setContentDescription("Действия с коллекцией");
+        actions.addView(menu,ui.size(42,44));ui.on(menu,()->{
+            PopupMenu popup=new PopupMenu(this,menu);
+            popup.getMenu().add(0,1,0,"Переименовать");
+            popup.getMenu().add(0,2,1,"Удалить коллекцию");
+            popup.setOnMenuItemClickListener(it->{if(it.getItemId()==1)renameCollection(chosen);else removeCollection(chosen);return true;});
+            popup.show();
+        });
+        body.addView(actions,ui.size(-1,-2));ui.gap(body,10);
         boolean found=false;
-        for(NativeLibrary.Entry entry:repo.entries())if(visible(entry)&&entry.collections.contains(chosen)){
+        for(NativeLibrary.Entry entry:repo.entries())if(repo.libraryVisible(entry)&&entry.collections.contains(chosen)){
             addCard(body,entry,true);found=true;
         }
         if(!found)addMessage(body,"В коллекции пока нет тайтлов");
     }
-    private void editCollection(String old){
-        EditText text=new EditText(this);text.setSingleLine(true);text.setTextColor(ui.ink(TEXT));text.setTypeface(ui.font());text.setText(old);text.setSelection(old.length());
-        new AlertDialog.Builder(this).setTitle(old.isEmpty()?"Новая коллекция":"Переименовать коллекцию").setView(text)
-            .setPositiveButton("Сохранить",(d,w)->{
-                String n=text.getText().toString().trim();if(n.isEmpty()||n.length()>44){message("Название должно содержать от 1 до 44 символов");return;}
-                for(String e:repo.collectionNames())if(!e.equals(old)&&e.equalsIgnoreCase(n)){message("Коллекция уже существует");return;}
-                if(!old.isEmpty()){
-                    repo.collectionNames.remove(old);
-                    for(NativeLibrary.Entry i:repo.entries())if(i.collections.remove(old)){i.collections.add(n);repo.save(i);}
-                    collection=n;
-                }
-                if(!repo.collectionNames.contains(n))repo.collectionNames.add(n);
-                repo.saveSettings();refresh();
-            }).setNegativeButton("Отмена",null).show();
+    private void renameCollection(String old){
+        EditText input=new EditText(this);input.setSingleLine(true);input.setText(old);input.selectAll();
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Переименовать коллекцию").setView(input)
+            .setPositiveButton("Сохранить",null).setNegativeButton("Отмена",null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String name=input.getText().toString().trim();
+            if(name.isEmpty()||name.length()>80){input.setError("От 1 до 80 символов");return;}
+            for(String e:repo.collectionNames())if(!e.equals(old)&&e.equalsIgnoreCase(name)){input.setError("Такая коллекция уже есть");return;}
+            repo.renameCollection(old,name);collection=name;dialog.dismiss();refresh();
+        });
     }
     private void removeCollection(String name){
         new AlertDialog.Builder(this).setTitle("Удалить коллекцию?").setMessage("Тайтлы и оценки останутся в списках.")
-            .setPositiveButton("Удалить",(d,w)->{
-                repo.collectionNames.remove(name);
-                for(NativeLibrary.Entry i:repo.entries())if(i.collections.remove(name))repo.save(i);
-                repo.saveSettings();collection="";refresh();
-            }).setNegativeButton("Отмена",null).show();
+            .setPositiveButton("Удалить",(d,w)->{repo.deleteCollection(name);collection="";refresh();})
+            .setNegativeButton("Отмена",null).show();
     }
     static String format(NativeLibrary.Entry i,boolean detailed){
         String kind=KINDS.getOrDefault(i.kind,"");
@@ -736,6 +757,7 @@ public final class MainActivity extends Activity {
         if(detailed&&!status.isEmpty())line.add(status);
         return String.join(", ",line);
     }
+    void clearPosterMisses(){missingPosters.evictAll();}
     ImageView poster(NativeLibrary.Entry entry,int widthDp,int heightDp){
         return poster(entry,widthDp,heightDp,18,false);
     }
@@ -753,24 +775,33 @@ public final class MainActivity extends Activity {
         v.setAdjustViewBounds(false);v.setScaleType(crop?ImageView.ScaleType.CENTER_CROP:ImageView.ScaleType.FIT_CENTER);
         v.setLayoutParams(ui.size(widthDp,heightDp));
         v.setBackground(ui.shape(ui.palette(0xffe7ded2,0xff322e2b,0xff10161e),radius,0));
-        if(entry.poster==null||entry.poster.isEmpty())return v;
-        String key=entry.poster;
+        if(!repo.canLoadPoster(entry))return v;
+        String key=repo.posterCacheKey(entry);
         Bitmap cached=bitmaps.get(key);
         if(cached!=null){v.setImageBitmap(cached);return v;}
         v.setTag(key);
-        images.execute(()->{
-            try {
-                Bitmap b=repo.poster(entry);
-                if(b!=null){
-                    bitmaps.put(key,b);
-                    runOnUiThread(()->{
-                        if(!isFinishing()&&key.equals(v.getTag())){
-                            v.setImageBitmap(b);
-                            if(v.isAttachedToWindow())ui.enter(v,2,0);
-                        }
-                    });
+        String missingKey=key+'|'+entry.poster+'|'+entry.posterAlt+'|'+entry.malId;
+        Long failedAt=missingPosters.get(missingKey);
+        if(failedAt!=null&&android.os.SystemClock.elapsedRealtime()-failedAt<90_000L)return v;
+        ArrayList<PosterBinding> waiting=pendingPosters.get(key);
+        if(waiting!=null){waiting.add(new PosterBinding(entry,v));return v;}
+        ArrayList<PosterBinding> first=new ArrayList<>();first.add(new PosterBinding(entry,v));
+        pendingPosters.put(key,first);
+        if(!images.isShutdown())images.execute(()->{
+            Bitmap bitmap=repo.poster(entry);
+            runOnUiThread(()->{
+                ArrayList<PosterBinding> listeners=pendingPosters.remove(key);
+                if(isFinishing()||isDestroyed()||listeners==null)return;
+                if(bitmap==null){missingPosters.put(missingKey,android.os.SystemClock.elapsedRealtime());return;}
+                bitmaps.put(key,bitmap);
+                for(PosterBinding binding:listeners){
+                    ImageView target=binding.target.get();
+                    if(target!=null&&key.equals(target.getTag())&&repo.canLoadPoster(binding.entry)){
+                        target.setImageBitmap(bitmap);
+                        if(target.isAttachedToWindow())ui.enter(target,2,0);
+                    }
                 }
-            }catch(Exception ignored){}
+            });
         });
         return v;
     }

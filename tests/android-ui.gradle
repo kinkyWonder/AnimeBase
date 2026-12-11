@@ -1,0 +1,19 @@
+/* Opt-in only: normal builds and the APK have no Robolectric dependencies.
+ * ./gradlew -I tests/android-ui.gradle :app:testDebugUnitTest --tests '*AniBaseUiSmoke'
+ */
+allprojects { p ->
+    if (p.path == ':app') p.pluginManager.withPlugin('com.android.application') {
+        p.android.testOptions.unitTests.includeAndroidResources = true
+        p.android.sourceSets.test.java.srcDir(p.rootProject.file('tests/android-ui'))
+        p.dependencies.add('testImplementation', 'junit:junit:4.13.2')
+        p.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.14.1')
+        p.tasks.withType(Test).configureEach {
+            maxHeapSize = '640m'
+            if (System.getenv('GITHUB_ACTIONS') == 'true')
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            for (key in ['http.proxyHost','http.proxyPort','https.proxyHost','https.proxyPort','javax.net.ssl.trustStore'])
+                if (System.getProperty(key)) systemProperty key, System.getProperty(key)
+            testLogging { events 'passed','failed','skipped' }
+        }
+    }
+}

@@ -55,7 +55,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.Objects;
+import java.util.LinkedHashSet;
 
 import static io.github.kinkywonder.animebase.NativeUi.*;
 
@@ -81,17 +81,20 @@ public final class MainActivity extends Activity {
         @Override protected int sizeOf(String key,Bitmap image){return image.getAllocationByteCount();}
     };
     private final LruCache<String,Long> missingPosters=new LruCache<>(280);
-    // Mutated only on the main thread; every visible copy of an anime shares one load.
-    private final Map<String,ArrayList<PosterBinding>> pendingPosters=new HashMap<>();
-    private static final class PosterBinding{
-        final NativeLibrary.Entry entry;
-        final java.lang.ref.WeakReference<ImageView> target;
-        PosterBinding(NativeLibrary.Entry entry,ImageView target){
-            this.entry=entry;this.target=new java.lang.ref.WeakReference<>(target);
-        }
+    // Only attached, nearby views request and retain decoded posters. The disk cache
+    // remains canonical per anime and two on-screen copies share the same job.
+    private final LinkedHashSet<PosterView> posterViews=new LinkedHashSet<>();
+    private final Map<String,PosterLoad> pendingPosters=new HashMap<>();
+    private final int[] coordinates=new int[2];
+    private boolean posterCheckScheduled;
+    private static final class PosterLoad {
+        final ArrayList<PosterView> views=new ArrayList<>();
+        volatile boolean needed=true;
     }
     private final ArrayDeque<Route> history=new ArrayDeque<>();
     private final Map<String,Integer> scrolls=new HashMap<>();
+    private final LruCache<String,Integer> libraryWindows=new LruCache<>(12);
+    private static final int LIBRARY_CHUNK=40;
     private final ArrayList<NativeLibrary.Entry> result=new ArrayList<>();
     private Map<String,String> knownGenres=new LinkedHashMap<>(), rxGenres=new LinkedHashMap<>();
     private final NativeBrowseFilters browseFilters=new NativeBrowseFilters(), searchFilters=new NativeBrowseFilters(),
@@ -101,7 +104,8 @@ public final class MainActivity extends Activity {
     private String query="";
     private boolean rxSearch;
     private Runnable pendingCatalog;
-    private int catalogTab=0,listTab=0,catalogPage=1,requestRound;
+    private int catalogTab=0,listTab=0,catalogPage=0;
+    private volatile int requestRound;
     private final int[] sorts={0,0,0,0};
     private final String[] listFilters={"","","",""};
     private String page="home", collection="";
@@ -109,7 +113,12 @@ public final class MainActivity extends Activity {
     private String catalogKey="";
     private int enterDirection, nextReveal=-1;
     private ValueAnimator filterHeight;
-    private byte[] pendingExport;
+    // A document-provider write must finish even if Android replaces this Activity.
+    private static final ExecutorService EXPORT_IO=Executors.newSingleThreadExecutor();
+    private static final String EXPORT_STATE="pending-export-id";
+    private PendingExport exportDrafts;
+    private String pendingExportId;
+    private boolean exportBusy;
     private Future<?> bookmarkTask;
     private int importRound;
     boolean importing;
@@ -131,6 +140,13 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         repo=new NativeLibrary(this);
+        exportDrafts=new PendingExport(getNoBackupFilesDir());
+        if(saved!=null){
+            pendingExportId=saved.getString(EXPORT_STATE);
+            if(pendingExportId!=null)page="export";
+        }
+        final String restoredDraft=pendingExportId;
+        EXPORT_IO.execute(()->exportDrafts.prune(restoredDraft));
         browsePreferences=getSharedPreferences("catalog-filters-v1",MODE_PRIVATE);
         browseFilters.restore(browsePreferences,"browse");
         searchFilters.restore(browsePreferences,"search");
@@ -159,7 +175,7 @@ public final class MainActivity extends Activity {
     void openDetail(NativeLibrary.Entry entry){
         closeKeyboard();
         history.push(new Route(page,current,collection,scrollY()));
-        current=entry;
+        current=repo.withPersonal(entry);
         page="detail";
         enterDirection=1;
         redraw(0);
@@ -207,6 +223,8 @@ public final class MainActivity extends Activity {
     }
     private int panel(){return ui.palette(0xfff3ece4,0xff302c29,Color.BLACK);}
     private void redraw(int y){
+        // A related-title route or a dialog can outlive a network result or a local edit.
+        if("detail".equals(page)&&current!=null)current=repo.withPersonal(current);
         cancelFilterHeight();
         ui.light=light();ui.amoled="amoled".equals(repo.theme);
         final int direction=enterDirection;enterDirection=0;
@@ -222,6 +240,8 @@ public final class MainActivity extends Activity {
         }
         scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);
         scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOnScrollChangeListener((v,x,pos,oldX,oldY)->schedulePosterCheck());
+        scroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->schedulePosterCheck());
         body=ui.column();
         body.setPadding(ui.dp(16),ui.dp("home".equals(page)?3:14),ui.dp(16),ui.dp(12));
         scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
@@ -472,27 +492,26 @@ public final class MainActivity extends Activity {
         if(!append&&!force&&key.equals(catalogKey)){paintCatalog();return;}
         if(append&&(!catalogMore||catalogWorking))return;
         if(!append){
-            result.clear();catalogPage=1;catalogMore=false;catalogOffline=false;catalogKey=key;nextReveal=-1;
+            result.clear();catalogPage=0;catalogMore=false;catalogKey=key;nextReveal=-1;
         }
-        catalogWorking=true;
+        catalogOffline=false;catalogWorking=true;
         paintCatalog();
-        int request=++requestRound, requested=append?catalogPage+1:1;
+        final int request=++requestRound,cursor=catalogPage;
         if(pendingCatalog!=null)handler.removeCallbacks(pendingCatalog);
         pendingCatalog=()->work.execute(()->{
-            List<NativeLibrary.Entry> found=null;int raw=0;
-            try {found=repo.search(requestQuery,requested);raw=repo.currentPageRawCount();}
-            catch(Exception ignored){}
-            final List<NativeLibrary.Entry> values=found;final int rawCount=raw;
+            CatalogPager.Result<NativeLibrary.Entry> loaded=CatalogPager.load(cursor,PAGE_SIZE,n->{
+                if(requestRound!=request)throw new IOException("Superseded search");
+                List<NativeLibrary.Entry> visible=repo.search(requestQuery,n);
+                return new CatalogPager.Batch<>(visible,repo.currentPageRawCount());
+            });
             runOnUiThread(()->{
-                if(isFinishing()||requestRound!=request)return;
-                catalogWorking=false;catalogOffline=values==null;
+                if(isFinishing()||isDestroyed()||requestRound!=request)return;
+                catalogWorking=false;catalogOffline=loaded.failed;
                 nextReveal=append?result.size():0;
-                if(values!=null){
-                    for(NativeLibrary.Entry item:values){
-                        if(result.stream().noneMatch(r->r.key.equals(item.key)))result.add(item);
-                    }
-                    catalogPage=requested;catalogMore=rawCount>=PAGE_SIZE;
-                }else{catalogMore=false;}
+                LinkedHashSet<String> seen=new LinkedHashSet<>();
+                for(NativeLibrary.Entry item:result)seen.add(item.key);
+                for(NativeLibrary.Entry item:loaded.visible)if(seen.add(item.key))result.add(item);
+                catalogPage=loaded.lastPage;catalogMore=loaded.hasMore;
                 if("home".equals(page))paintCatalog();
             });
         });
@@ -521,8 +540,9 @@ public final class MainActivity extends Activity {
                 &&"catalog-loading".equals(results.getChildAt(0).getTag()))return;
         results.removeAllViews();
         if(catalogOffline){
-            addMessage(results,"Каталог недоступен. Ниже сохранённые результаты, если они есть.");
-            results.addView(ui.action("Повторить",()->loadCatalog(false,true)),ui.size(-1,43));
+            addMessage(results,catalogPage>0?"Следующая страница не загрузилась. Предыдущие результаты сохранены.":
+                "Каталог недоступен. Ниже сохранённые результаты, если они есть.");
+            results.addView(ui.action("Повторить",()->loadCatalog(true,false)),ui.size(-1,43));
             ui.gap(results,8);
         }
         if(!searchTab()&&catalogTab==0&&!catalogWorking&&!catalogOffline){
@@ -537,8 +557,9 @@ public final class MainActivity extends Activity {
             order++;
         }
         if(catalogWorking)addLoading(results);
-        else if(display.isEmpty()&&!catalogOffline)addMessage(results,"Ничего не найдено");
-        if(catalogMore&&!catalogWorking)
+        else if(display.isEmpty()&&!catalogOffline)addMessage(results,catalogMore?
+            "На просмотренных страницах совпадений пока нет. Можно проверить ещё.":"Ничего не найдено");
+        if(catalogMore&&!catalogWorking&&!catalogOffline)
             results.addView(ui.action("Показать ещё",()->loadCatalog(true,false)),ui.size(-1,44));
     }
     private void renderLists(){
@@ -571,8 +592,29 @@ public final class MainActivity extends Activity {
         collectionParam.topMargin=ui.dp(5);collectionParam.bottomMargin=ui.dp(8);
         body.addView(collections,collectionParam);
         sortEntries(list,sorts[listTab]);
-        for(NativeLibrary.Entry i:list)addCard(body,i,true);
+        showLibraryRows("list:"+listTab+":"+sorts[listTab]+":"+listFilters[listTab],list,i->addCard(body,i,true));
         if(list.isEmpty())addMessage(body,"Здесь пока нет тайтлов");
+    }
+    // Mount a large imported library in chunks; filtering, sorting and counts
+    // always use every record. Keep the loaded length when returning from detail.
+    void showLibraryRows(String key,List<NativeLibrary.Entry> items,java.util.function.Consumer<NativeLibrary.Entry> draw){
+        Integer restored=libraryWindows.get(key);
+        addLibraryChunk(key,items,draw,0,restored==null?LIBRARY_CHUNK:restored);
+    }
+    private void addLibraryChunk(String key,List<NativeLibrary.Entry> items,java.util.function.Consumer<NativeLibrary.Entry> draw,int start,int requested){
+        int end=Math.min(requested,items.size());
+        for(int i=start;i<end;i++)draw.accept(items.get(i));
+        if(end>=items.size())return;
+        LinearLayout owner=body;
+        TextView more=ui.action("Показать ещё · "+end+" из "+items.size(),()->{});
+        ui.on(more,()->{
+            if(body!=owner||more.getParent()!=owner)return;
+            owner.removeView(more);
+            int next=Math.min(end+LIBRARY_CHUNK,items.size());
+            libraryWindows.put(key,next);
+            addLibraryChunk(key,items,draw,end,next);
+        });
+        owner.addView(more,ui.size(-1,46));
     }
     private void addLoading(LinearLayout into){
         LinearLayout loading=ui.row();loading.setTag("catalog-loading");
@@ -726,11 +768,10 @@ public final class MainActivity extends Activity {
             popup.show();
         });
         body.addView(actions,ui.size(-1,-2));ui.gap(body,10);
-        boolean found=false;
-        for(NativeLibrary.Entry entry:repo.entries())if(repo.libraryVisible(entry)&&entry.collections.contains(chosen)){
-            addCard(body,entry,true);found=true;
-        }
-        if(!found)addMessage(body,"В коллекции пока нет тайтлов");
+        ArrayList<NativeLibrary.Entry> members=new ArrayList<>();
+        for(NativeLibrary.Entry entry:repo.entries())if(repo.libraryVisible(entry)&&entry.collections.contains(chosen))members.add(entry);
+        showLibraryRows("collection:"+chosen,members,entry->addCard(body,entry,true));
+        if(members.isEmpty())addMessage(body,"В коллекции пока нет тайтлов");
     }
     private void renameCollection(String old){
         EditText input=new EditText(this);input.setSingleLine(true);input.setText(old);input.selectAll();
@@ -762,48 +803,88 @@ public final class MainActivity extends Activity {
         return poster(entry,widthDp,heightDp,18,false);
     }
     private ImageView poster(NativeLibrary.Entry entry,int widthDp,int heightDp,int radius,boolean crop){
-        ImageView v=new ImageView(this){
-            private final Path mask=new Path();
-            @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
-                super.onSizeChanged(w,h,oldW,oldH);
-                mask.reset();float r=ui.dp(radius);mask.addRoundRect(0,0,w,h,r,r,Path.Direction.CW);
-            }
-            @Override protected void onDraw(Canvas canvas){
-                int save=canvas.save();canvas.clipPath(mask);super.onDraw(canvas);canvas.restoreToCount(save);
-            }
-        };
+        PosterView v=new PosterView(entry,radius);
         v.setAdjustViewBounds(false);v.setScaleType(crop?ImageView.ScaleType.CENTER_CROP:ImageView.ScaleType.FIT_CENTER);
         v.setLayoutParams(ui.size(widthDp,heightDp));
         v.setBackground(ui.shape(ui.palette(0xffe7ded2,0xff322e2b,0xff10161e),radius,0));
-        if(!repo.canLoadPoster(entry))return v;
-        String key=repo.posterCacheKey(entry);
+        return v;
+    }
+    private final class PosterView extends ImageView {
+        final NativeLibrary.Entry entry;
+        final String cacheKey,missingKey;
+        final int radius;
+        final Path mask=new Path();
+        boolean active;
+        PosterView(NativeLibrary.Entry entry,int radius){
+            super(MainActivity.this);this.entry=entry;this.radius=radius;
+            cacheKey=repo.posterCacheKey(entry);
+            missingKey=cacheKey+'|'+entry.poster+'|'+entry.posterAlt+'|'+entry.malId;
+        }
+        @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+            super.onSizeChanged(w,h,oldW,oldH);
+            mask.reset();float r=ui.dp(radius);mask.addRoundRect(0,0,w,h,r,r,Path.Direction.CW);
+            schedulePosterCheck();
+        }
+        @Override protected void onDraw(Canvas canvas){
+            int save=canvas.save();canvas.clipPath(mask);super.onDraw(canvas);canvas.restoreToCount(save);
+        }
+        @Override protected void onAttachedToWindow(){
+            super.onAttachedToWindow();
+            if(!cacheKey.isEmpty()){posterViews.add(this);schedulePosterCheck();}
+        }
+        @Override protected void onDetachedFromWindow(){
+            posterViews.remove(this);setActive(false);super.onDetachedFromWindow();
+        }
+        void setActive(boolean on){
+            if(active==on)return;
+            active=on;
+            if(on){requestPoster(this);return;}
+            setImageDrawable(null); // ScrollView keeps off-screen Views, not their Bitmaps.
+            PosterLoad job=pendingPosters.get(cacheKey);
+            if(job!=null&&job.views.remove(this)&&job.views.isEmpty()){
+                job.needed=false;pendingPosters.remove(cacheKey);
+            }
+        }
+    }
+    private void schedulePosterCheck(){
+        if(posterCheckScheduled||isFinishing()||isDestroyed())return;
+        posterCheckScheduled=true;
+        handler.postDelayed(()->{
+            posterCheckScheduled=false;
+            if(scroll==null||!scroll.isAttachedToWindow()||isFinishing()||isDestroyed())return;
+            scroll.getLocationInWindow(coordinates);int top=coordinates[1],height=scroll.getHeight();
+            int margin=Math.min(height/2,ui.dp(180));
+            for(PosterView view:posterViews){
+                view.getLocationInWindow(coordinates);
+                view.setActive(PosterWindow.contains(coordinates[1]-top,view.getHeight(),height,margin));
+            }
+        },24);
+    }
+    private void requestPoster(PosterView view){
+        NativeLibrary.Entry entry=view.entry;
+        String key=view.cacheKey;
+        if(!repo.canLoadPoster(entry)||images.isShutdown())return;
         Bitmap cached=bitmaps.get(key);
-        if(cached!=null){v.setImageBitmap(cached);return v;}
-        v.setTag(key);
-        String missingKey=key+'|'+entry.poster+'|'+entry.posterAlt+'|'+entry.malId;
-        Long failedAt=missingPosters.get(missingKey);
-        if(failedAt!=null&&android.os.SystemClock.elapsedRealtime()-failedAt<90_000L)return v;
-        ArrayList<PosterBinding> waiting=pendingPosters.get(key);
-        if(waiting!=null){waiting.add(new PosterBinding(entry,v));return v;}
-        ArrayList<PosterBinding> first=new ArrayList<>();first.add(new PosterBinding(entry,v));
-        pendingPosters.put(key,first);
-        if(!images.isShutdown())images.execute(()->{
+        if(cached!=null){view.setImageBitmap(cached);return;}
+        Long failedAt=missingPosters.get(view.missingKey);
+        if(failedAt!=null&&android.os.SystemClock.elapsedRealtime()-failedAt<90_000L)return;
+        PosterLoad existing=pendingPosters.get(key);
+        if(existing!=null){existing.views.add(view);return;}
+        PosterLoad job=new PosterLoad();job.views.add(view);pendingPosters.put(key,job);
+        final String missingKey=view.missingKey;
+        images.execute(()->{
+            if(!job.needed)return;
             Bitmap bitmap=repo.poster(entry);
             runOnUiThread(()->{
-                ArrayList<PosterBinding> listeners=pendingPosters.remove(key);
-                if(isFinishing()||isDestroyed()||listeners==null)return;
+                if(isFinishing()||isDestroyed()||pendingPosters.get(key)!=job)return;
+                pendingPosters.remove(key);
                 if(bitmap==null){missingPosters.put(missingKey,android.os.SystemClock.elapsedRealtime());return;}
                 bitmaps.put(key,bitmap);
-                for(PosterBinding binding:listeners){
-                    ImageView target=binding.target.get();
-                    if(target!=null&&key.equals(target.getTag())&&repo.canLoadPoster(binding.entry)){
-                        target.setImageBitmap(bitmap);
-                        if(target.isAttachedToWindow())ui.enter(target,2,0);
-                    }
+                for(PosterView target:job.views)if(target.active&&repo.canLoadPoster(target.entry)){
+                    target.setImageBitmap(bitmap);if(target.isAttachedToWindow())ui.enter(target,2,0);
                 }
             });
         });
-        return v;
     }
 
     private LinearLayout makeNav(){
@@ -950,34 +1031,51 @@ public final class MainActivity extends Activity {
         refresh();
     }
 
-    void saveExport(String body,String format){
-        byte[] bytes=exportBytes(body,format);if(bytes==null||pendingExport!=null)return;
-        pendingExport=bytes;
+    void exportFile(NativeLibrary.ExportOptions selected,boolean share){
+        if(exportBusy||pendingExportId!=null){message("Экспорт уже готовится");return;}
+        exportBusy=true;
+        final NativeLibrary.ExportOptions options=selected.snapshot();
+        final String format=options.csv?"csv":"jsonl";
+        EXPORT_IO.execute(()->{
+            try{
+                String body=repo.export(options);
+                if(body.isEmpty())throw new IOException("Нет записей для экспорта");
+                byte[] bytes=body.getBytes(StandardCharsets.UTF_8);
+                if(bytes.length>PendingExport.MAX_BYTES){
+                    runOnUiThread(()->{exportBusy=false;message("Файл слишком большой. Экспортируй списки отдельно.");});return;
+                }
+                if(share){
+                    Uri uri=ExportShareProvider.prepare(getApplicationContext(),bytes,format);
+                    runOnUiThread(()->{
+                        exportBusy=false;if(!canPresentExport())return;
+                        Intent send=new Intent(Intent.ACTION_SEND).setType(mime(format)).putExtra(Intent.EXTRA_STREAM,uri);
+                        send.setClipData(ClipData.newRawUri("Экспорт библиотеки",uri));
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        try{startActivity(Intent.createChooser(send,"Поделиться файлом"));}
+                        catch(RuntimeException e){message("Не удалось открыть список приложений");}
+                    });
+                }else{
+                    String id=exportDrafts.prepare(bytes);
+                    runOnUiThread(()->openExportPicker(id,format));
+                }
+            }catch(IOException|RuntimeException e){
+                runOnUiThread(()->{exportBusy=false;if(canPresentExport())message("Не удалось подготовить файл");});
+            }
+        });
+    }
+    private boolean canPresentExport(){return !isFinishing()&&!isDestroyed()&&"export".equals(page);}
+    private void openExportPicker(String id,String format){
+        exportBusy=false;
+        if(!canPresentExport()){EXPORT_IO.execute(()->exportDrafts.discard(id));return;}
+        pendingExportId=id;
         Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(mime(format));intent.putExtra(Intent.EXTRA_TITLE,"anibase-library."+format);
         try{startActivityForResult(intent,EXPORT_CODE);}
-        catch(RuntimeException e){pendingExport=null;message("Не удалось открыть сохранение файла");}
+        catch(RuntimeException e){pendingExportId=null;EXPORT_IO.execute(()->exportDrafts.discard(id));message("Не удалось открыть сохранение файла");}
     }
-    void shareExport(String body,String format){
-        byte[] bytes=exportBytes(body,format);if(bytes==null)return;
-        work.execute(()->{
-            try{
-                Uri uri=ExportShareProvider.prepare(this,bytes,format);
-                runOnUiThread(()->{
-                    if(isFinishing())return;
-                    Intent send=new Intent(Intent.ACTION_SEND).setType(mime(format)).putExtra(Intent.EXTRA_STREAM,uri);
-                    send.setClipData(ClipData.newRawUri("Экспорт библиотеки",uri));
-                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(Intent.createChooser(send,"Поделиться файлом"));
-                });
-            }catch(IOException|RuntimeException e){message("Не удалось подготовить файл");}
-        });
-    }
-    private byte[] exportBytes(String body,String ext){
-        if(body==null||body.isEmpty()||!"csv".equals(ext)&&!"jsonl".equals(ext))return null;
-        byte[] bytes=body.getBytes(StandardCharsets.UTF_8);
-        if(bytes.length>8_000_000){message("Файл слишком большой. Экспортируй списки отдельно.");return null;}
-        return bytes;
+    @Override protected void onSaveInstanceState(Bundle state){
+        super.onSaveInstanceState(state);
+        if(pendingExportId!=null)state.putString(EXPORT_STATE,pendingExportId);
     }
     private static String mime(String format){return "csv".equals(format)?"text/csv":"application/x-ndjson";}
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
@@ -987,14 +1085,22 @@ public final class MainActivity extends Activity {
             return;
         }
         if(requestCode!=EXPORT_CODE)return;
-        byte[] bytes=pendingExport;pendingExport=null;
-        if(resultCode!=RESULT_OK||data==null||data.getData()==null||bytes==null)return;
+        String id=pendingExportId;pendingExportId=null;
+        if(resultCode!=RESULT_OK||data==null||data.getData()==null){EXPORT_IO.execute(()->exportDrafts.discard(id));return;}
         Uri uri=data.getData();
-        work.execute(()->{
-            try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
-                if(out==null)throw new IOException("No output");out.write(bytes);
-            }catch(IOException|RuntimeException e){message("Не удалось сохранить файл");return;}
-            message("Файл сохранён");
+        final android.content.Context app=getApplicationContext();
+        EXPORT_IO.execute(()->{
+            boolean ok=false;
+            try{
+                if(!exportDrafts.exists(id))throw new IOException("Missing export");
+                try(OutputStream out=app.getContentResolver().openOutputStream(uri,"wt")){
+                    exportDrafts.copyTo(id,out);
+                }
+                ok=true;
+            }catch(IOException|RuntimeException ignored){/* Never report a partially written document as saved. */}
+            finally{exportDrafts.discard(id);}
+            final String result=ok?"Файл сохранён":"Не удалось записать файл. Повтори экспорт.";
+            new Handler(Looper.getMainLooper()).post(()->Toast.makeText(app,result,Toast.LENGTH_SHORT).show());
         });
     }
     void message(String text){runOnUiThread(()->{if(!isFinishing())Toast.makeText(this,text,Toast.LENGTH_SHORT).show();});}

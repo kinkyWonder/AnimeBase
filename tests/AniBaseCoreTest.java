@@ -40,6 +40,19 @@ public final class AniBaseCoreTest {
         check(TitleMatch.find("Series Two","Сериал 2",Collections.singletonList(item("2","Series 2nd Season","Сериал 2"))).exact==null,"Russian-only most likely gets reviewed if original disagrees");
         check(TitleMatch.find("Tets Title","Тест",Collections.singletonList(item("3","Test Title"))).exact==null,"fuzzy does not auto-import");
 
+        check("10".equals(TitleMatch.find("Star Light","Свет звезды",Collections.singletonList(
+            item("10","Starlight","Свет звезды"))).exact),"spacing confirmed by exact translated title");
+        check(TitleMatch.find("Star Light","Свет звезды",Arrays.asList(
+            item("10","Starlight","Свет звезды"),item("11","Starlight 2","Свет звезды"))).exact==null,
+            "ambiguous translated title needs review");
+        check(TitleMatch.find("Star Light","Свет звезды",Collections.singletonList(
+            item("12","Starlight 2","Свет звезды"))).exact==null,"never import the sequel by a shared translation");
+        check(TitleMatch.find("Star Light","Совсем другое название",Collections.singletonList(
+            item("10","Starlight","Свет звезды"))).exact==null,"spacing alone stays manual");
+
+        check(TitleMatch.find("Star Light","Starlight",Collections.singletonList(
+            item("10","Starlight"))).exact==null,"same spelling variation in both columns is not independent confirmation");
+
         check(!CatalogFilters.accepts("ONA","2024",true,2010),"hide ONA");
         check(!CatalogFilters.accepts("tv","2009",true,2010),"hide older year");
         check(CatalogFilters.accepts("tv","2010",true,2010)&&CatalogFilters.accepts("tv","",true,2010),"inclusive year, unknown kept locally");

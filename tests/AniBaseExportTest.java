@@ -39,12 +39,11 @@ public final class AniBaseExportTest {
         require(visualOnly.contains("\"aspects\":{\"visual\":null}")&&!visualOnly.contains("\"rating\""),"criteria are independent from overall");
         require(AniBaseExport.write(Collections.emptyList(),true,true,axes,true,true,true).isEmpty(),"empty export");
         boolean[] lists={true,false,true,false};
-        require(AniBaseExport.eligible(0,false,false,false,false,lists),"selected visible normal");
-        require(!AniBaseExport.eligible(1,false,false,true,true,lists),"non-selected list");
-        require(!AniBaseExport.eligible(0,true,false,true,true,lists),"hidden entry");
-        require(!AniBaseExport.eligible(0,false,true,true,false,lists),"adult content needs explicit export opt-in");
-        require(!AniBaseExport.eligible(0,false,true,false,true,lists),"adult filter is respected");
-        require(AniBaseExport.eligible(0,false,true,true,true,lists),"adult export explicitly allowed");
+        require(AniBaseExport.eligible(0,false,false,false,lists),"selected visible normal");
+        require(!AniBaseExport.eligible(1,false,true,true,lists),"non-selected list");
+        require(!AniBaseExport.eligible(0,true,true,false,lists),"adult content needs explicit export opt-in");
+        require(!AniBaseExport.eligible(0,true,false,true,lists),"adult filter is respected");
+        require(AniBaseExport.eligible(0,true,true,true,lists),"adult export explicitly allowed");
 
         if(args.length>0){
             Path directory=Path.of(args[0]);

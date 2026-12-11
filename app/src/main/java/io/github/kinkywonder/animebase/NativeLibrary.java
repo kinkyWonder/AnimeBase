@@ -107,7 +107,9 @@ public final class NativeLibrary {
 
     public synchronized List<Entry> entries(){
         List<Entry> out=new ArrayList<>();
-        for(Entry e:data.values())out.add(copy(e));
+        // Row lists and exports don't display nested relations. openDetail()/merge()
+        // reattaches saved relations (including offline) for the one opened entry.
+        for(Entry e:data.values())out.add(copy(e,false));
         return out;
     }
     public synchronized Entry find(String key){
@@ -142,7 +144,11 @@ public final class NativeLibrary {
         if(e.key==null||e.key.isEmpty())e.key="shiki:"+e.id;
         if(e.id==null||e.id.isEmpty())return;
         if(e.list>=0&&e.addedAt==0)e.addedAt=System.currentTimeMillis();
-        data.put(e.key,copy(e));
+        // UI actions edit personal fields only. A slower dialog may still refer to
+        // a catalog-row snapshot from before details, relations and poster URLs arrived.
+        Entry existing=data.get(e.key);
+        if(existing==null)data.put(e.key,copy(e));
+        else copyPersonal(e,existing);
         persist();
     }
     private void persist(){
@@ -213,7 +219,7 @@ public final class NativeLibrary {
 
     public List<Entry> search(CatalogQuery query,int page)throws IOException{
         setPageRawCount(0);pageTrendFallback.set(false);
-        if(query==null||page<1||page>250||
+        if(query==null||page<1||page>CatalogPager.MAX_PAGE||
             (query.adultOnly&&(!adultEnabled||query.feed!=CatalogQuery.Feed.SEARCH))||
             (query.toYear>0&&query.fromYear>query.toYear))return new ArrayList<>();
         final String requestHost=host;
@@ -408,9 +414,15 @@ public final class NativeLibrary {
         public boolean csv,original,rating,comments,date,collections,includeAdult;
         public boolean[] lists={true,true,true,true};
         public boolean[] axes=new boolean[RatingMath.COUNT];
+        ExportOptions snapshot(){
+            ExportOptions out=new ExportOptions();
+            out.csv=csv;out.original=original;out.rating=rating;out.comments=comments;out.date=date;
+            out.collections=collections;out.includeAdult=includeAdult;
+            out.axes=axes.clone();out.lists=lists.clone();return out;
+        }
     }
     boolean exportEligible(Entry e,ExportOptions o){
-        return AniBaseExport.eligible(e.list,false,e.adult,adultEnabled,o.includeAdult,o.lists);
+        return AniBaseExport.eligible(e.list,e.adult,adultEnabled,o.includeAdult,o.lists);
     }
     public String export(ExportOptions o){
         List<AniBaseExport.Row> rows=new ArrayList<>();

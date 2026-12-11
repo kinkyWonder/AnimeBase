@@ -83,9 +83,14 @@ final class TitleMatch {
         boolean corroborated=false;
         if(!ranked.isEmpty()){
             Ranked<T> top=ranked.get(0);
+            // Splits such as "Star Light"/"Starlight" are safe to confirm only
+            // when the second, independent official title is an exact match too.
+            boolean compactConfirmed=top.original==92&&top.russian>=100&&
+                !org.replace(" ","").equals(rus.replace(" ",""));
             boolean conflict=false;
             for(int i=1;i<ranked.size();i++){
                 Ranked<T> other=ranked.get(i);
+                if(compactConfirmed&&(other.original>=92||other.russian>=100))conflict=true;
                 if(top.original>=100&&other.original>=100){
                     // Two works share the export's original title. Russian must uniquely corroborate.
                     if(top.russian<100||other.russian>=100)conflict=true;
@@ -93,8 +98,10 @@ final class TitleMatch {
                 else if(top.original>=100&&top.russian<100&&other.russian>=100)conflict=true;
             }
             // When an original name is provided, a Russian-only match is a suggestion, not a confirmed sequel.
-            if(!conflict&&(top.original>=100||(org.isEmpty()&&top.russian>=100))){
+            if(!conflict&&(top.original>=100||compactConfirmed||(org.isEmpty()&&top.russian>=100))){
                 exact=top.candidate.item;
+                // For a compact original, still search the translated title separately:
+                // that request may expose another season sharing its translation.
                 corroborated=top.original>=100&&top.russian>=100;
             }
         }

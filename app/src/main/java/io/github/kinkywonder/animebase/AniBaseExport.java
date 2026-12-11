@@ -33,9 +33,10 @@ final class AniBaseExport {
 
     private AniBaseExport() {}
 
-    static boolean eligible(int list,boolean hidden,boolean adult,boolean adultEnabled,
+    // Catalog hiding is intentionally not an input: selected personal lists stay exportable.
+    static boolean eligible(int list,boolean adult,boolean adultEnabled,
             boolean includeAdult,boolean[] lists){
-        return !hidden&&list>=0&&list<lists.length&&lists[list]&&(!adult||adultEnabled&&includeAdult);
+        return list>=0&&list<lists.length&&lists[list]&&(!adult||adultEnabled&&includeAdult);
     }
 
     static String write(List<Row> rows,boolean csv,boolean rating,boolean[] axes,

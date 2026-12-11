@@ -356,28 +356,28 @@ final class NativeScreens {
 
     static void quick(MainActivity a){
         backTitle(a,"Быстрая оценка");add(a.body,txt(a,"Передвинь ползунок. Быстрая оценка сохранится при отпускании.",13,muted(a)));spacer(a,a.body,9);
-        boolean any=false;
-        for(Entry item:a.repo.entries()){
-            if(item.list!=0||a.repo.overall(item)>=0||!a.repo.libraryVisible(item))continue;any=true;
+        List<Entry> pending=new ArrayList<>();
+        for(Entry item:a.repo.entries())if(item.list==0&&a.repo.overall(item)<0&&a.repo.libraryVisible(item))pending.add(item);
+        a.showLibraryRows("quick",pending,item->{
             LinearLayout card=surface(a,a.body);pad(a,card,11,9);
             LinearLayout heading=row(a);heading.addView(a.poster(item,58,81),lp(dp(a,58),dp(a,81)));
             TextView n=title(a,item.name(),22);n.setPadding(dp(a,12),0,0,0);heading.addView(n,new LinearLayout.LayoutParams(0,-2,1));
             heading.setOnClickListener(v->a.openDetail(item));heading.setFocusable(true);add(card,heading);add(card,quickStars(a,item));
             a.ui.enter(card,3,0);spacer(a,a.body,10);
-        }
-        if(!any)add(a.body,txt(a,"Нет просмотренных тайтлов без оценки.",14,muted(a)));
+        });
+        if(pending.isEmpty())add(a.body,txt(a,"Нет просмотренных тайтлов без оценки.",14,muted(a)));
     }
 
     static void hidden(MainActivity a){
         backTitle(a,"Скрытые тайтлы");add(a.body,txt(a,"Скрытие не удаляет оценку, заметки и список.",13,muted(a)));spacer(a,a.body,10);
-        boolean any=false;
-        for(Entry item:a.repo.entries()){
-            if(!item.hidden&&!a.repo.isHidden(item.key))continue;if(item.adult&&!a.repo.adultEnabled)continue;any=true;
+        List<Entry> hidden=new ArrayList<>();
+        for(Entry item:a.repo.entries())if(item.hidden&&a.repo.libraryVisible(item))hidden.add(item);
+        a.showLibraryRows("hidden",hidden,item->{
             LinearLayout r=row(a);pad(a,r,2,6);r.addView(a.poster(item,35,49),lp(dp(a,35),dp(a,49)));
             TextView n=txt(a,item.name(),15,textColor(a));n.setPadding(dp(a,9),0,dp(a,5),0);r.addView(n,new LinearLayout.LayoutParams(0,-2,1));
             r.addView(action(a,"Вернуть",()->{a.repo.setHidden(item,false);a.invalidateCatalog();a.refresh();}));add(a.body,r);rule(a,a.body);
-        }
-        if(!any)add(a.body,txt(a,"Скрытых тайтлов нет.",14,muted(a)));
+        });
+        if(hidden.isEmpty())add(a.body,txt(a,"Скрытых тайтлов нет.",14,muted(a)));
     }
 
     static void settings(MainActivity a){
@@ -677,8 +677,8 @@ final class NativeScreens {
         if(a.repo.adultEnabled){CheckBox extra=check(a,"Добавить также мои 18+ аниме",false);
             extra.setOnCheckedChangeListener((v,on)->{o.includeAdult=on;recount.run();});add(axes,extra);}
         spacer(a,a.body,12);add(a.body,count);spacer(a,a.body,8);
-        TextView save=action(a,"Сохранить файл",()->a.saveExport(a.repo.export(o),o.csv?"csv":"jsonl"));
-        TextView share=action(a,"Поделиться",()->a.shareExport(a.repo.export(o),o.csv?"csv":"jsonl"));
+        TextView save=action(a,"Сохранить файл",()->a.exportFile(o,false));
+        TextView share=action(a,"Поделиться",()->a.exportFile(o,true));
         resultActions.add(save);resultActions.add(share);
         touch(a,save,a.ui.palette(0xffe8e0d5,0xff333033,0xff142032),17,line(a));
         add(a.body,save);spacer(a,a.body,7);add(a.body,share);
